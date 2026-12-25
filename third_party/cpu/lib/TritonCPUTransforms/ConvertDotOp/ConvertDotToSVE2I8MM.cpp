@@ -735,8 +735,6 @@ static LogicalResult convertPackedSME2G128Loop(
       rewriter.getContext(), "llvm.aarch64.sme.read.hor.vg4.nxv4f32");
   StringAttr scvtf = StringAttr::get(
       rewriter.getContext(), "llvm.aarch64.sve.scvtf.nxv4f32.nxv4i32");
-  StringAttr fmla = StringAttr::get(
-      rewriter.getContext(), "llvm.aarch64.sve.fmla.u.nxv4f32");
   StringAttr writeF = StringAttr::get(
       rewriter.getContext(), "llvm.aarch64.sme.write.hor.vg4.nxv4f32");
   for (auto [panel, unused] : llvm::enumerate(packedPanels)) {
@@ -760,11 +758,10 @@ static LogicalResult convertPackedSME2G128Loop(
                               rewriter, loc, nxv4f32Ty, scvtf,
                               ValueRange{undefScale, predicate32, qRow})
                               .getResult(0);
-        nextRows.push_back(LLVM::CallIntrinsicOp::create(
-                               rewriter, loc, nxv4f32Ty, fmla,
-                               ValueRange{predicate32, oldRow, converted,
-                                          scalableScale})
-                               .getResult(0));
+        // Keep the original rounding points. Target FP contraction policy
+        // cannot undo an explicitly emitted FMLA intrinsic.
+        Value product = LLVM::FMulOp::create(rewriter, loc, converted, scalableScale);
+        nextRows.push_back(LLVM::FAddOp::create(rewriter, loc, oldRow, product));
       }
       LLVM::CallIntrinsicOp::create(
           rewriter, loc, writeF,
@@ -773,13 +770,10 @@ static LogicalResult convertPackedSME2G128Loop(
     }
   }
 
-  // Finalize one ZA row immediately at the original row-store site.  Keeping
-  // the generic vector<16x16xf32> epilogue would materialize both tiles in
-  // general SVE registers and spill roughly 200 vectors per dual-M kernel.
+  // Read the completed rows before another dot or loop can overwrite ZA.
+  // The stores stay at their original sites to preserve memory ordering.
   StringAttr readRow = StringAttr::get(
       rewriter.getContext(), "llvm.aarch64.sme.read.horiz.nxv4f32");
-  StringAttr fmls = StringAttr::get(
-      rewriter.getContext(), "llvm.aarch64.sve.fmls.u.nxv4f32");
   for (auto [panel, epilogue] : llvm::enumerate(candidate.epilogues)) {
     // The correction may be computed, or its original load may alias an
     // intervening store. Preserve the SSA value instead of reloading memory.
@@ -795,22 +789,20 @@ static LogicalResult convertPackedSME2G128Loop(
                             .getResult(0);
     for (int32_t row = 0; row < 16; ++row) {
       vector::StoreOp oldStore = epilogue.stores[row];
-      rewriter.setInsertionPoint(oldStore);
+      rewriter.setInsertionPoint(oldLoop);
       Value passthrough = LLVM::UndefOp::create(rewriter, loc, nxv4f32Ty);
       Value accumulated = LLVM::CallIntrinsicOp::create(
                               rewriter, loc, nxv4f32Ty, readRow,
                               ValueRange{passthrough, predicate32,
                                          i32(panel + 2), i32(row)})
                               .getResult(0);
+      rewriter.setInsertionPoint(oldStore);
       Value zeroPoint = vector::ExtractOp::create(
           rewriter, loc, epilogue.lhsZeroPoint, row);
       Value zeroPointVector = vector::BroadcastOp::create(
           rewriter, loc, cast<VectorType>(nxv4f32Ty), zeroPoint);
-      Value corrected = LLVM::CallIntrinsicOp::create(
-                            rewriter, loc, nxv4f32Ty, fmls,
-                            ValueRange{predicate32, accumulated, weightedSum,
-                                       zeroPointVector})
-                            .getResult(0);
+      Value correction = LLVM::FMulOp::create(rewriter, loc, weightedSum, zeroPointVector);
+      Value corrected = LLVM::FSubOp::create(rewriter, loc, accumulated, correction);
       Value lhsScale =
           vector::ExtractOp::create(rewriter, loc, epilogue.lhsScale, row);
       Value oneSixteenth = arith::ConstantFloatOp::create(

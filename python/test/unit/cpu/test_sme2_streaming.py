@@ -45,6 +45,7 @@ def _sme2_g128_grouped_packed_kernel(
     output,
     K: tl.constexpr,
     OFFSET: tl.constexpr,
+    EXTRA_DOT: tl.constexpr,
 ):
     groups = K // 128
     lhs_lanes = tl.arange(0, 2048)
@@ -76,6 +77,14 @@ def _sme2_g128_grouped_packed_kernel(
         scale = tl.load(rhs_scale + group * 16 + cols)
         result0 += tl.dot(lhs0, rhs, out_dtype=tl.int32).to(tl.float32) * scale[None, :]
         result1 += tl.dot(lhs1, rhs, out_dtype=tl.int32).to(tl.float32) * scale[None, :]
+
+    if EXTRA_DOT:
+        # A second ZA user must not corrupt either panel of the reduction.
+        inner = tl.arange(0, 128)
+        a = tl.load(lhs_data + rows[:, None] * 128 + inner[None, :])
+        b = tl.load(lhs_data + inner[:, None] * 16 + cols[None, :])
+        extra = tl.dot(a, b, out_dtype=tl.int32)
+        tl.store(output + 512 + rows[:, None] * 16 + cols[None, :], extra.to(tl.bfloat16))
 
     weighted_sum = tl.load(rhs_weighted_sum + cols) + OFFSET
     scale0 = tl.load(lhs_scale + rows)
@@ -275,8 +284,8 @@ def test_sme2_g128_dot_lowering():
 
 
 @requires_darwin_sme2
-@pytest.mark.parametrize("k,offset", [(128, 0.0), (256, 0.0), (256, 1.0)])
-def test_sme2_g128_group_loop_lowering(k, offset):
+@pytest.mark.parametrize("k,offset,extra", [(128, 0.0, False), (256, 0.0, False), (256, 1.0, True)])
+def test_sme2_g128_group_loop_lowering(k, offset, extra):
     torch.manual_seed(1)
     m, n = 32, 16
     lhs = torch.randint(-128, 128, (m, k), dtype=torch.int8)
@@ -294,7 +303,7 @@ def test_sme2_g128_group_loop_lowering(k, offset):
             * 16
             * rhs_scale[group]
         )
-    output = torch.empty((m, n), dtype=torch.bfloat16)
+    output = torch.empty((m + (16 if extra else 0), n), dtype=torch.bfloat16)
     args = (
         _pack_g128_lhs(lhs),
         lhs_scale,
@@ -304,11 +313,16 @@ def test_sme2_g128_group_loop_lowering(k, offset):
         rhs_weighted_sum,
         output,
     )
-    meta = {"K": k, "OFFSET": offset, "enable_sme2": True}
+    meta = {"K": k, "OFFSET": offset, "EXTRA_DOT": extra, "enable_sme2": True}
+    if extra:
+        meta.update(enable_fp_fusion=False, enable_fast_math=False)
     compiled = _sme2_g128_grouped_packed_kernel.warmup(
         *args, grid=(1,), **meta
     )
-    assert compiled.asm["asm"].count("smopa") == 64
+    assert compiled.asm["asm"].count("smopa") == (96 if extra else 64)
+    if extra:
+        assert "llvm.aarch64.sve.fmla" not in compiled.asm["llir"]
+        assert "llvm.aarch64.sve.fmls" not in compiled.asm["llir"]
 
     _sme2_g128_grouped_packed_kernel[(1,)](*args, **meta)
     expected = torch.zeros((m, n), dtype=torch.float32)
@@ -324,4 +338,8 @@ def test_sme2_g128_group_loop_lowering(k, offset):
         * lhs_scale[:, None]
         * (1.0 / 16.0)
     )
-    torch.testing.assert_close(output, expected.to(torch.bfloat16), rtol=0, atol=0)
+    if extra:
+        panel = args[0][:2048].int()
+        expected_extra = panel.view(16, 128) @ panel.view(128, 16)
+        torch.testing.assert_close(output[m:], expected_extra.to(torch.bfloat16), rtol=0, atol=0)
+    torch.testing.assert_close(output[:m], expected.to(torch.bfloat16), rtol=0, atol=0)

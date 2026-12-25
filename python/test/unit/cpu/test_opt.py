@@ -163,6 +163,23 @@ def test_single_program_scalar_return_rejects_invalid_abi():
                       enable_single_program_entry=True, single_program_return_type="i32")
 
 
+def test_scalar_return_checks_ttir_file(tmp_path):
+    src = tmp_path / "unsafe.ttir"
+    src.write_text("""
+    module {
+      tt.func public @unsafe(%result: !tt.ptr<i32>) {
+        %one = arith.constant 1 : i32
+        %next = tt.addptr %result, %one : !tt.ptr<i32>, i32
+        tt.store %next, %one : !tt.ptr<i32>
+        tt.return
+      }
+    }
+    """)
+    with pytest.raises(RuntimeError, match="Scalar C return output"):
+        triton.compile(str(src), options={"enable_single_program_entry": True,
+                                         "single_program_return_type": "i32"})
+
+
 @pytest.mark.parametrize("case", ["type", "offset", "vector", "escape"])
 def test_single_program_scalar_return_rejects_unsafe_output(case):
     @triton.jit

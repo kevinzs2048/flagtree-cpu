@@ -417,12 +417,15 @@ class CPUBackend(BaseBackend):
         # leaving the annotation in IR without changing generated code.
         passes.ttir.add_loop_unroll(pm)
         pm.run(mod, "make_ttir")
-        if opt.single_program_return_type:
-            _verify_single_scalar_result(mod, opt.single_program_return_type)
         return mod
 
     @staticmethod
     def make_ttcir(mod, metadata, opt):
+        # File inputs skip the producer stage. Check the actual TTIR passed
+        # to lowering and require this check before creating a scalar slot.
+        if opt.single_program_return_type:
+            _verify_single_scalar_result(mod, opt.single_program_return_type)
+            metadata["_verified_scalar_return"] = opt.single_program_return_type
         # TTIR -> TTCIR
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
@@ -569,6 +572,8 @@ class CPUBackend(BaseBackend):
         assert len(kernel_names) == 1, f"expected exactly 1 kernel in a module, got {kernel_names}"
 
         if options.enable_single_program_entry:
+            if options.single_program_return_type != metadata.pop("_verified_scalar_return", None):
+                raise RuntimeError("Scalar C return requires verified TTIR input")
             metadata["single_program_name"] = cpu.add_single_program_entry(
                 mod, kernel_names[0], options.single_program_return_type or "void"
             )
