@@ -44,6 +44,7 @@ def _sme2_g128_grouped_packed_kernel(
     rhs_weighted_sum,
     output,
     K: tl.constexpr,
+    OFFSET: tl.constexpr,
 ):
     groups = K // 128
     lhs_lanes = tl.arange(0, 2048)
@@ -76,7 +77,7 @@ def _sme2_g128_grouped_packed_kernel(
         result0 += tl.dot(lhs0, rhs, out_dtype=tl.int32).to(tl.float32) * scale[None, :]
         result1 += tl.dot(lhs1, rhs, out_dtype=tl.int32).to(tl.float32) * scale[None, :]
 
-    weighted_sum = tl.load(rhs_weighted_sum + cols)
+    weighted_sum = tl.load(rhs_weighted_sum + cols) + OFFSET
     scale0 = tl.load(lhs_scale + rows)
     scale1 = tl.load(lhs_scale + 16 + rows)
     zero0 = tl.load(lhs_zero_point + rows)
@@ -274,8 +275,8 @@ def test_sme2_g128_dot_lowering():
 
 
 @requires_darwin_sme2
-@pytest.mark.parametrize("k", [128, 256])
-def test_sme2_g128_group_loop_lowering(k):
+@pytest.mark.parametrize("k,offset", [(128, 0.0), (256, 0.0), (256, 1.0)])
+def test_sme2_g128_group_loop_lowering(k, offset):
     torch.manual_seed(1)
     m, n = 32, 16
     lhs = torch.randint(-128, 128, (m, k), dtype=torch.int8)
@@ -303,7 +304,7 @@ def test_sme2_g128_group_loop_lowering(k):
         rhs_weighted_sum,
         output,
     )
-    meta = {"K": k, "enable_sme2": True}
+    meta = {"K": k, "OFFSET": offset, "enable_sme2": True}
     compiled = _sme2_g128_grouped_packed_kernel.warmup(
         *args, grid=(1,), **meta
     )
@@ -319,7 +320,7 @@ def test_sme2_g128_group_loop_lowering(k):
     expected *= lhs_scale[:, None]
     expected -= (
         lhs_zero_point[:, None]
-        * rhs_weighted_sum[None, :]
+        * (rhs_weighted_sum[None, :] + offset)
         * lhs_scale[:, None]
         * (1.0 / 16.0)
     )

@@ -781,13 +781,18 @@ static LogicalResult convertPackedSME2G128Loop(
   StringAttr fmls = StringAttr::get(
       rewriter.getContext(), "llvm.aarch64.sve.fmls.u.nxv4f32");
   for (auto [panel, epilogue] : llvm::enumerate(candidate.epilogues)) {
-    auto weightedLoad =
-        epilogue.weightedSum.getDefiningOp<vector::LoadOp>();
-    assert(weightedLoad && "matched SME2 weighted sum must be a vector load");
-    rewriter.setInsertionPoint(epilogue.stores.front());
-    Value weightedSum = vector::LoadOp::create(
-        rewriter, loc, cast<VectorType>(nxv4f32Ty), weightedLoad.getBase(),
-        weightedLoad.getIndices());
+    // The correction may be computed, or its original load may alias an
+    // intervening store. Preserve the SSA value instead of reloading memory.
+    rewriter.setInsertionPointAfterValue(epilogue.weightedSum);
+    Value weightedSum = LLVM::CallIntrinsicOp::create(
+        rewriter, loc, nxv4f32Ty,
+        StringAttr::get(rewriter.getContext(),
+                        "llvm.vector.insert.nxv4f32.v16f32"),
+        ValueRange{LLVM::UndefOp::create(rewriter, loc, nxv4f32Ty),
+                   epilogue.weightedSum,
+                   LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(),
+                                            rewriter.getI64IntegerAttr(0))})
+                            .getResult(0);
     for (int32_t row = 0; row < 16; ++row) {
       vector::StoreOp oldStore = epilogue.stores[row];
       rewriter.setInsertionPoint(oldStore);
