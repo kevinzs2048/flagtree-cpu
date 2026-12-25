@@ -607,7 +607,7 @@ EXPORT void sdot_gemm_q4_0_v2_smmla_bf16(
     const int8_t   *W_packed, // [N × K/32 × 18 bytes] int8 (Q4_0 v2 kxor layout)
     uint16_t       *out_bf16, // [M, N] bf16 output
     int64_t M, int64_t K, int64_t N) {
-  if (M < 2) return;  // caller falls back for M=1
+  if (M <= 0 || N <= 0) return;
   const int64_t K_blocks = K / 32;
   const int64_t row_bytes = K_blocks * 18;
 
@@ -625,9 +625,10 @@ EXPORT void sdot_gemm_q4_0_v2_smmla_bf16(
   const int64_t M_left  = M % 2;
 
   #pragma omp parallel for schedule(static)
-  for (int64_t np = 0; np < N / 2; np++) {
+  for (int64_t np = 0; np < (N + 1) / 2; np++) {
     int64_t n0 = np * 2;
-    int64_t n1 = n0 + 1;
+    // Duplicate the last column into the unused lane for odd N.
+    int64_t n1 = n0 + 1 < N ? n0 + 1 : n0;
 
     for (int64_t mp = 0; mp < M_pairs; mp++) {
       int64_t m0 = mp * 2;
@@ -706,9 +707,11 @@ EXPORT void sdot_gemm_q4_0_v2_smmla_bf16(
       vst1q_f32(vals, fp_acc);
       for (int i = 0; i < 4; i++) std::memcpy(&bits[i], &vals[i], 4);
       out_bf16[m0 * N + n0] = (uint16_t)(bits[0] >> 16);
-      out_bf16[m0 * N + n1] = (uint16_t)(bits[1] >> 16);
       out_bf16[m1 * N + n0] = (uint16_t)(bits[2] >> 16);
-      out_bf16[m1 * N + n1] = (uint16_t)(bits[3] >> 16);
+      if (n1 != n0) {
+        out_bf16[m0 * N + n1] = (uint16_t)(bits[1] >> 16);
+        out_bf16[m1 * N + n1] = (uint16_t)(bits[3] >> 16);
+      }
     }
   }
 

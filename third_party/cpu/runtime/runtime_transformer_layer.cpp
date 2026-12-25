@@ -45,6 +45,12 @@ static inline float bf16_to_f32_scalar(uint16_t b) {
   return f;
 }
 
+static inline uint16_t truncate_bf16(float v) {
+  uint32_t bits;
+  std::memcpy(&bits, &v, sizeof(bits));
+  return static_cast<uint16_t>(bits >> 16);
+}
+
 static void rms_norm_bf16(const uint16_t *x, const uint16_t *weight,
                            uint16_t *out, int64_t D, float eps) {
   /* Compute sum of squares */
@@ -70,9 +76,7 @@ static void rms_norm_bf16(const uint16_t *x, const uint16_t *weight,
   }
   for (; d < D; ++d) {
     float v = bf16_to_f32_scalar(x[d]) * rms * bf16_to_f32_scalar(weight[d]);
-    uint32_t bits;
-    std::memcpy(&bits, &v, sizeof(bits));
-    out[d] = static_cast<uint16_t>(bits >> 16);
+    out[d] = truncate_bf16(v);
   }
 }
 
@@ -170,32 +174,24 @@ static void apply_rope_bf16(uint16_t *q, uint16_t *k,
                               const uint16_t *cos_emb, const uint16_t *sin_emb,
                               int64_t n_heads, int64_t n_kv_heads, int64_t head_dim) {
   int64_t half = head_dim / 2;
-  /* Apply to Q heads */
-  for (int64_t h = 0; h < n_heads; h++) {
-    uint16_t *qh = q + h * head_dim;
-    for (int64_t d = 0; d + 4 <= half; d += 4) {
-      float32x4_t q0 = bf16x4_to_f32(qh + d);
-      float32x4_t q1 = bf16x4_to_f32(qh + half + d);
+  for (int64_t h = 0; h < n_heads + n_kv_heads; ++h) {
+    uint16_t *row = h < n_heads ? q + h * head_dim : k + (h - n_heads) * head_dim;
+    int64_t d = 0;
+    for (; d + 4 <= half; d += 4) {
+      float32x4_t a = bf16x4_to_f32(row + d);
+      float32x4_t b = bf16x4_to_f32(row + half + d);
       float32x4_t c = bf16x4_to_f32(cos_emb + d);
       float32x4_t s = bf16x4_to_f32(sin_emb + d);
-      float32x4_t r0 = vsubq_f32(vmulq_f32(q0, c), vmulq_f32(q1, s));
-      float32x4_t r1 = vaddq_f32(vmulq_f32(q0, s), vmulq_f32(q1, c));
-      f32_to_bf16x4(qh + d, r0);
-      f32_to_bf16x4(qh + half + d, r1);
+      f32_to_bf16x4(row + d, vsubq_f32(vmulq_f32(a, c), vmulq_f32(b, s)));
+      f32_to_bf16x4(row + half + d, vaddq_f32(vmulq_f32(a, s), vmulq_f32(b, c)));
     }
-  }
-  /* Apply to K heads */
-  for (int64_t h = 0; h < n_kv_heads; h++) {
-    uint16_t *kh = k + h * head_dim;
-    for (int64_t d = 0; d + 4 <= half; d += 4) {
-      float32x4_t k0 = bf16x4_to_f32(kh + d);
-      float32x4_t k1 = bf16x4_to_f32(kh + half + d);
-      float32x4_t c = bf16x4_to_f32(cos_emb + d);
-      float32x4_t s = bf16x4_to_f32(sin_emb + d);
-      float32x4_t r0 = vsubq_f32(vmulq_f32(k0, c), vmulq_f32(k1, s));
-      float32x4_t r1 = vaddq_f32(vmulq_f32(k0, s), vmulq_f32(k1, c));
-      f32_to_bf16x4(kh + d, r0);
-      f32_to_bf16x4(kh + half + d, r1);
+    for (; d < half; ++d) {
+      float a = bf16_to_f32_scalar(row[d]);
+      float b = bf16_to_f32_scalar(row[half + d]);
+      float c = bf16_to_f32_scalar(cos_emb[d]);
+      float s = bf16_to_f32_scalar(sin_emb[d]);
+      row[d] = truncate_bf16(a * c - b * s);
+      row[half + d] = truncate_bf16(a * s + b * c);
     }
   }
 }
@@ -352,11 +348,14 @@ static void fused_mlp_full(
 /* ── Residual add (inline) ─────────────────────────────── */
 
 static void residual_add_bf16(uint16_t *residual, const uint16_t *x, int64_t D) {
-  for (int64_t d = 0; d + 4 <= D; d += 4) {
+  int64_t d = 0;
+  for (; d + 4 <= D; d += 4) {
     float32x4_t r = bf16x4_to_f32(residual + d);
     float32x4_t v = bf16x4_to_f32(x + d);
     f32_to_bf16x4(residual + d, vaddq_f32(r, v));
   }
+  for (; d < D; ++d)
+    residual[d] = truncate_bf16(bf16_to_f32_scalar(residual[d]) + bf16_to_f32_scalar(x[d]));
 }
 
 /* ═══════════════════════════════════════════════════════════
