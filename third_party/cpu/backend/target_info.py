@@ -24,6 +24,11 @@ _DARWIN_AARCH64_FEATURE_MAP = {
     "hw.optional.arm.FEAT_FP16": "fullfp16",
     "hw.optional.arm.FEAT_BF16": "bf16",
     "hw.optional.arm.FEAT_I8MM": "i8mm",
+    # LLVM's host feature probe currently reports only NEON on Apple
+    # silicon.  Query SME separately, but keep it as a capability only: the
+    # CPU compiler enables streaming mode on explicitly opted-in kernels.
+    "hw.optional.arm.FEAT_SME": "sme",
+    "hw.optional.arm.FEAT_SME2": "sme2",
 }
 
 _PR_SVE_GET_VL = 51
@@ -90,6 +95,16 @@ def supplement_aarch64_features(
     features.difference_update(mapped_features - common_features)
     features.update(common_features)
     return features
+
+
+def get_darwin_sme_max_bits() -> int:
+    """Read Apple's maximum streaming vector length in bytes, returning bits."""
+    try:
+        result = subprocess.run(["sysctl", "-n", "hw.optional.arm.sme_max_svl_b"],
+                                capture_output=True, text=True)
+        return 8 * int(result.stdout) if result.returncode == 0 else 0
+    except (OSError, ValueError):
+        return 0
 
 
 def get_sve_vector_bits(prctl: Optional[Callable[[int, int, int, int, int], int]] = None, ) -> int:

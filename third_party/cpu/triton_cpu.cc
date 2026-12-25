@@ -132,9 +132,13 @@ void init_triton_cpu_passes_ttcpuir(py::module &&m) {
         convertInt8, convertFp16, convertBf16));
   });
   m.def("add_convert_dot_to_sve2_i8mm",
-        [](mlir::PassManager &pm, bool fixedOnly) {
-          pm.addPass(mlir::triton::cpu::createConvertDotToSVE2I8MM(fixedOnly));
-        });
+        [](mlir::PassManager &pm, bool fixedOnly, bool enableSME2) {
+          pm.addPass(
+              mlir::triton::cpu::createConvertDotToSVE2I8MM(fixedOnly,
+                                                             enableSME2));
+        },
+        py::arg("pm"), py::arg("fixedOnly"),
+        py::arg("enableSME2") = false);
   m.def("add_convert_dot_to_fma", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::cpu::createConvertDotToFMA());
   });

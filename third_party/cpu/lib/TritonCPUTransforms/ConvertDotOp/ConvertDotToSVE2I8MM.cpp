@@ -81,6 +81,32 @@ struct PackedQ4M4Dot {
   MemBuffer rhsPacked;
 };
 
+// Physical panels for the G128 SME2 path.  The frontend exposes the layout
+// through ordinary reshape/permute/nibble operations; lowering reloads the
+// proven packed buffers in the exact K4 slices consumed by MOPA.
+struct PackedSME2G128Dot {
+  MemBuffer lhsPacked;
+  MemBuffer rhsPacked;
+};
+
+// A complete groupwise FP32 accumulation around one packed G128 dot.  The
+// portable Triton source carries vector<16x16xf32> through an scf.for.  SME2
+// lowering instead keeps that value in an FP32 ZA tile across every group,
+// avoiding a 16x16 register/loop-phi round trip for each G128 block.
+struct PackedSME2G128Loop {
+  struct Epilogue {
+    Value lhsScale;
+    Value lhsZeroPoint;
+    Value weightedSum;
+    SmallVector<vector::StoreOp, 16> stores;
+  };
+  scf::ForOp loop;
+  SmallVector<cpu::DotOp, 2> dots;
+  SmallVector<PackedSME2G128Dot, 2> packed;
+  Value rhsScale;
+  SmallVector<Epilogue, 2> epilogues;
+};
+
 struct PackedQ4M4Epilogue {
   PackedQ4M4Dot dot;
   // Optional token-asymmetric activation correction.  Empty values denote
@@ -130,9 +156,774 @@ static SmallVector<Value> get2DIndices(Location loc, const MemBuffer &buf,
                                        int64_t row, int64_t col,
                                        PatternRewriter &rewriter);
 static bool matchSplatIntegerConstant(Value value, int64_t expected);
+static Value getOtherMulOperand(arith::MulFOp op, Value known);
+static bool matchPackedSME2G128Dot(cpu::DotOp op,
+                                   PackedSME2G128Dot &candidate);
+static bool matchPackedSME2G128Loop(scf::ForOp loop,
+                                    PackedSME2G128Loop &candidate);
+static LogicalResult convertPackedSME2G128Loop(
+    PackedSME2G128Loop &candidate, PatternRewriter &rewriter);
+static bool hasOnlyReadOrNoEffects(scf::ForOp loop);
+static Value insertFixedInScalable(Location loc, Value fixed, Type scalableTy,
+                                   PatternRewriter &rewriter);
+static Value extractFixedFromScalable(Location loc, Value scalable,
+                                      VectorType fixedTy,
+                                      PatternRewriter &rewriter);
+static Value convertSME2ScalableF32ToBF16(Location loc, Value source,
+                                          PatternRewriter &rewriter);
+static LogicalResult convertSME2BF16Trunc(arith::TruncFOp op,
+                                          PatternRewriter &rewriter);
 
-// Packed-loop rewrites rebuild only the values needed by the native dot
-// microkernel and then erase the original loop.  That is legal only when the
+// One SME2 MOPA consumes sixteen rows, sixteen columns and four K bytes per
+// instruction at Apple's 512-bit streaming vector length.  Recognize one
+// complete G128 dot so ZA retains the partial sum across all 32 MOPA calls and
+// is read back only once.  The frontend remains an ordinary tl.dot; SME2 is a
+// target lowering selected by the per-kernel compiler option.
+static bool isSME2G128Dot(cpu::DotOp op) {
+  auto lhsTy = dyn_cast<VectorType>(op.getA().getType());
+  auto rhsTy = dyn_cast<VectorType>(op.getB().getType());
+  auto accTy = dyn_cast<VectorType>(op.getC().getType());
+  if (!lhsTy || !rhsTy || !accTy ||
+      lhsTy.getShape() != ArrayRef<int64_t>({16, 128}) ||
+      rhsTy.getShape() != ArrayRef<int64_t>({128, 16}) ||
+      accTy.getShape() != ArrayRef<int64_t>({16, 16}) ||
+      !lhsTy.getElementType().isInteger(8) ||
+      !rhsTy.getElementType().isInteger(8) ||
+      !accTy.getElementType().isInteger(32))
+    return false;
+  return matchSplatIntegerConstant(op.getC(), 0);
+}
+
+// Emit the packed G128 integer tile into one ZA32 tile.  The physical-layout
+// proof is performed by matchPackedSME2G128Dot; this helper deliberately
+// reloads only the 64-byte K4 slices consumed by SMOPA instead of allowing the
+// generic vector lowering to materialize 3 KiB of logical operands in SSA.
+static void emitPackedSME2G128MOPAs(
+    Location loc, ArrayRef<PackedSME2G128Dot> panels, Value predicate8,
+    PatternRewriter &rewriter) {
+  assert(!panels.empty() && panels.size() <= 2 &&
+         "SME2 G128 lowering owns one or two M16 panels");
+  Type i8Ty = rewriter.getI8Type();
+  Type i32Ty = rewriter.getI32Type();
+  Type nxv16i8Ty = VectorType::get({16}, i8Ty, {true});
+  auto i32 = [&](int32_t value) {
+    return LLVM::ConstantOp::create(rewriter, loc, i32Ty,
+                                    rewriter.getI32IntegerAttr(value));
+  };
+
+  auto scalableI8Ty = cast<VectorType>(nxv16i8Ty);
+  Value shift4Scalable = arith::ConstantOp::create(
+      rewriter, loc, scalableI8Ty,
+      DenseElementsAttr::get(scalableI8Ty, rewriter.getI8IntegerAttr(4)));
+  Value highMaskScalable = arith::ConstantOp::create(
+      rewriter, loc, scalableI8Ty,
+      DenseElementsAttr::get(scalableI8Ty, rewriter.getI8IntegerAttr(-16)));
+  StringAttr lsl = StringAttr::get(
+      rewriter.getContext(), "llvm.aarch64.sve.lsl.u.nxv16i8");
+  StringAttr bitAnd = StringAttr::get(
+      rewriter.getContext(), "llvm.aarch64.sve.and.u.nxv16i8");
+  StringAttr smopa = StringAttr::get(
+      rewriter.getContext(), "llvm.aarch64.sme.smopa.wide.nxv16i8");
+
+  for (int64_t k = 0; k < 128; k += 4) {
+    const int64_t k4 = k / 4;
+    const int64_t subgroup = k4 / 8;
+    const int64_t inner = k4 % 8;
+
+    SmallVector<Value> rhsIndices(panels.front().rhsPacked.indices);
+    const int64_t pair = inner / 2;
+    rhsIndices.back() = shiftIndex(loc, rhsIndices.back(),
+                                   subgroup * 256 + pair * 64, rewriter);
+    Value rhsPackedScalable = vector::LoadOp::create(
+        rewriter, loc, cast<VectorType>(nxv16i8Ty),
+        panels.front().rhsPacked.memRef, rhsIndices);
+    Value rhsLow = LLVM::CallIntrinsicOp::create(
+                       rewriter, loc, nxv16i8Ty, lsl,
+                       ValueRange{predicate8, rhsPackedScalable,
+                                  shift4Scalable})
+                       .getResult(0);
+    Value rhsHigh = LLVM::CallIntrinsicOp::create(
+                        rewriter, loc, nxv16i8Ty, bitAnd,
+                        ValueRange{predicate8, rhsPackedScalable,
+                                   highMaskScalable})
+                        .getResult(0);
+    const char *zipName = (inner % 2 == 0)
+                              ? "llvm.aarch64.sve.zip1.nxv16i8"
+                              : "llvm.aarch64.sve.zip2.nxv16i8";
+    Value rhsScalable =
+        LLVM::CallIntrinsicOp::create(
+            rewriter, loc, nxv16i8Ty,
+            StringAttr::get(rewriter.getContext(), zipName),
+            ValueRange{rhsLow, rhsHigh})
+            .getResult(0);
+    for (auto [tile, panel] : llvm::enumerate(panels)) {
+      SmallVector<Value> lhsIndices(panel.lhsPacked.indices);
+      lhsIndices.back() = shiftIndex(loc, lhsIndices.back(),
+                                     subgroup * 512 + inner * 64, rewriter);
+      // A scalable load is the direct IR spelling of svld1 at the selected
+      // 512-bit streaming vector length.  Loading fixed vector<64xi8> and
+      // inserting it into SVE creates a variable-length stack bridge.
+      Value lhsScalable = vector::LoadOp::create(
+          rewriter, loc, cast<VectorType>(nxv16i8Ty),
+          panel.lhsPacked.memRef, lhsIndices);
+      LLVM::CallIntrinsicOp::create(
+          rewriter, loc, smopa,
+          ValueRange{i32(tile), predicate8, predicate8, lhsScalable,
+                     rhsScalable});
+    }
+  }
+}
+
+static LogicalResult convertSME2G128Dot(cpu::DotOp op,
+                                        PatternRewriter &rewriter) {
+  if (!isSME2G128Dot(op))
+    return failure();
+
+  Location loc = op.getLoc();
+  Type i1Ty = rewriter.getI1Type();
+  Type i8Ty = rewriter.getI8Type();
+  Type i32Ty = rewriter.getI32Type();
+  auto v64i8Ty = VectorType::get({64}, i8Ty);
+  auto v16i32Ty = VectorType::get({16}, i32Ty);
+  auto resultTy = VectorType::get({16, 16}, i32Ty);
+  Type nxv16i1Ty = VectorType::get({16}, i1Ty, {true});
+  Type nxv4i1Ty = VectorType::get({4}, i1Ty, {true});
+  Type nxv16i8Ty = VectorType::get({16}, i8Ty, {true});
+  Type nxv4i32Ty = VectorType::get({4}, i32Ty, {true});
+
+  auto i32 = [&](int32_t value) {
+    return LLVM::ConstantOp::create(rewriter, loc, i32Ty,
+                                    rewriter.getI32IntegerAttr(value));
+  };
+  StringAttr ptrue = StringAttr::get(
+      rewriter.getContext(), "llvm.aarch64.sve.ptrue.nxv16i1");
+  Value predicate8 = LLVM::CallIntrinsicOp::create(
+                         rewriter, loc, nxv16i1Ty, ptrue,
+                         ValueRange{i32(31)})
+                         .getResult(0);
+  StringAttr ptrue32 = StringAttr::get(
+      rewriter.getContext(), "llvm.aarch64.sve.ptrue.nxv4i1");
+  Value predicate32 = LLVM::CallIntrinsicOp::create(
+                          rewriter, loc, nxv4i1Ty, ptrue32,
+                          ValueRange{i32(31)})
+                          .getResult(0);
+
+  // Clear all ZA tiles.  This exact kernel owns fresh ZA state, so a full
+  // clear is both safe and independent of architectural ZA slice encodings.
+  StringAttr zeroZA = StringAttr::get(rewriter.getContext(),
+                                      "llvm.aarch64.sme.zero");
+  LLVM::CallIntrinsicOp::create(rewriter, loc, zeroZA,
+                                ValueRange{i32(255)});
+
+  StringAttr smopa = StringAttr::get(
+      rewriter.getContext(), "llvm.aarch64.sme.smopa.wide.nxv16i8");
+  PackedSME2G128Dot packed;
+  const bool usePackedLoads = matchPackedSME2G128Dot(op, packed);
+  Value shift4Scalable;
+  Value highMaskScalable;
+  if (usePackedLoads) {
+    auto scalableI8Ty = cast<VectorType>(nxv16i8Ty);
+    shift4Scalable = arith::ConstantOp::create(
+        rewriter, loc, scalableI8Ty,
+        DenseElementsAttr::get(scalableI8Ty,
+                               rewriter.getI8IntegerAttr(4)));
+    highMaskScalable = arith::ConstantOp::create(
+        rewriter, loc, scalableI8Ty,
+        DenseElementsAttr::get(scalableI8Ty,
+                               rewriter.getI8IntegerAttr(-16)));
+  }
+  for (int64_t k = 0; k < 128; k += 4) {
+    Value lhsFlat;
+    Value rhsFlat;
+    Value lhsScalable;
+    Value rhsScalable;
+    if (usePackedLoads) {
+      // LHS physical order is [K32-subgroup4, K4-block8, M16, K4].
+      // RHS physical order is [K32-subgroup4, K4-block8, N16, packed2].
+      // Loading one slice avoids materializing the frontend's complete
+      // 16x128 and 128x16 vectors in LLVM SelectionDAG.
+      const int64_t k4 = k / 4;
+      const int64_t subgroup = k4 / 8;
+      const int64_t inner = k4 % 8;
+      SmallVector<Value> lhsIndices(packed.lhsPacked.indices);
+      lhsIndices.back() = shiftIndex(loc, lhsIndices.back(),
+                                     subgroup * 512 + inner * 64, rewriter);
+      lhsFlat = vector::LoadOp::create(rewriter, loc, v64i8Ty,
+                                       packed.lhsPacked.memRef, lhsIndices);
+
+      SmallVector<Value> rhsIndices(packed.rhsPacked.indices);
+      const int64_t pair = inner / 2;
+      rhsIndices.back() = shiftIndex(loc, rhsIndices.back(),
+                                     subgroup * 256 + pair * 64, rewriter);
+      Value rhsBytes = vector::LoadOp::create(
+          rewriter, loc, v64i8Ty, packed.rhsPacked.memRef, rhsIndices);
+      Value rhsPackedScalable =
+          insertFixedInScalable(loc, rhsBytes, nxv16i8Ty, rewriter);
+      StringAttr lsl = StringAttr::get(
+          rewriter.getContext(), "llvm.aarch64.sve.lsl.u.nxv16i8");
+      StringAttr bitAnd = StringAttr::get(
+          rewriter.getContext(), "llvm.aarch64.sve.and.u.nxv16i8");
+      Value rhsLow = LLVM::CallIntrinsicOp::create(
+                         rewriter, loc, nxv16i8Ty, lsl,
+                         ValueRange{predicate8, rhsPackedScalable,
+                                    shift4Scalable})
+                         .getResult(0);
+      Value rhsHigh = LLVM::CallIntrinsicOp::create(
+                          rewriter, loc, nxv16i8Ty, bitAnd,
+                          ValueRange{predicate8, rhsPackedScalable,
+                                     highMaskScalable})
+                          .getResult(0);
+      const char *zipName = (inner % 2 == 0)
+                                ? "llvm.aarch64.sve.zip1.nxv16i8"
+                                : "llvm.aarch64.sve.zip2.nxv16i8";
+      rhsScalable =
+          LLVM::CallIntrinsicOp::create(
+              rewriter, loc, nxv16i8Ty,
+              StringAttr::get(rewriter.getContext(), zipName),
+              ValueRange{rhsLow, rhsHigh})
+              .getResult(0);
+      lhsScalable =
+          insertFixedInScalable(loc, lhsFlat, nxv16i8Ty, rewriter);
+    } else {
+      // Generic contiguous operands keep the simple fallback used by the
+      // compiler unit test and by non-packed Triton programs.
+      Value lhsTile = vector::ExtractStridedSliceOp::create(
+          rewriter, loc, op.getA(), ArrayRef<int64_t>{0, k},
+          ArrayRef<int64_t>{16, 4}, ArrayRef<int64_t>{1, 1});
+      lhsFlat = vector::ShapeCastOp::create(rewriter, loc, v64i8Ty, lhsTile);
+
+      Value rhsTile = vector::ExtractStridedSliceOp::create(
+          rewriter, loc, op.getB(), ArrayRef<int64_t>{k, 0},
+          ArrayRef<int64_t>{4, 16}, ArrayRef<int64_t>{1, 1});
+      Value rhsTransposed = vector::TransposeOp::create(
+          rewriter, loc, rhsTile, ArrayRef<int64_t>{1, 0});
+      rhsFlat =
+          vector::ShapeCastOp::create(rewriter, loc, v64i8Ty, rhsTransposed);
+      lhsScalable =
+          insertFixedInScalable(loc, lhsFlat, nxv16i8Ty, rewriter);
+      rhsScalable =
+          insertFixedInScalable(loc, rhsFlat, nxv16i8Ty, rewriter);
+    }
+    LLVM::CallIntrinsicOp::create(
+        rewriter, loc, smopa,
+        ValueRange{i32(0), predicate8, predicate8, lhsScalable, rhsScalable});
+  }
+
+  StringAttr readRow = StringAttr::get(
+      rewriter.getContext(), "llvm.aarch64.sme.read.horiz.nxv4i32");
+  Value result = arith::ConstantOp::create(rewriter, loc, resultTy,
+                                           rewriter.getZeroAttr(resultTy));
+  for (int64_t row = 0; row < 16; ++row) {
+    Value passthrough = LLVM::UndefOp::create(rewriter, loc, nxv4i32Ty);
+    Value scalable = LLVM::CallIntrinsicOp::create(
+                         rewriter, loc, nxv4i32Ty, readRow,
+                         ValueRange{passthrough, predicate32, i32(0), i32(row)})
+                         .getResult(0);
+    Value fixed =
+        extractFixedFromScalable(loc, scalable, v16i32Ty, rewriter);
+    result = vector::InsertOp::create(rewriter, loc, fixed, result, row);
+  }
+  rewriter.replaceOp(op, result);
+  return success();
+}
+
+static bool matchPackedSME2G128Contribution(
+    Value yielded, Value carried, cpu::DotOp &dot,
+    PackedSME2G128Dot &packed, Value &rhsScale) {
+  auto add = yielded.getDefiningOp<arith::AddFOp>();
+  if (!add)
+    return false;
+  Value contribution;
+  if (add.getLhs() == carried)
+    contribution = add.getRhs();
+  else if (add.getRhs() == carried)
+    contribution = add.getLhs();
+  else
+    return false;
+
+  auto mul = contribution.getDefiningOp<arith::MulFOp>();
+  if (!mul)
+    return false;
+  arith::SIToFPOp converted = mul.getLhs().getDefiningOp<arith::SIToFPOp>();
+  vector::BroadcastOp scaleBroadcast =
+      mul.getRhs().getDefiningOp<vector::BroadcastOp>();
+  if (!converted || !scaleBroadcast) {
+    converted = mul.getRhs().getDefiningOp<arith::SIToFPOp>();
+    scaleBroadcast = mul.getLhs().getDefiningOp<vector::BroadcastOp>();
+  }
+  if (!converted || !scaleBroadcast)
+    return false;
+  dot = converted.getIn().getDefiningOp<cpu::DotOp>();
+  if (!dot || !isSME2G128Dot(dot) ||
+      !matchPackedSME2G128Dot(dot, packed))
+    return false;
+  rhsScale = scaleBroadcast.getSource();
+  auto scaleTy = dyn_cast<VectorType>(rhsScale.getType());
+  auto scaleLoad = rhsScale.getDefiningOp<vector::LoadOp>();
+  return scaleTy && scaleTy.getShape() == ArrayRef<int64_t>({16}) &&
+         scaleTy.getElementType().isF32() && scaleLoad;
+}
+
+static bool matchSME2RowBroadcast16(Value value, Value &source) {
+  auto broadcast = value.getDefiningOp<vector::BroadcastOp>();
+  if (!broadcast)
+    return false;
+  auto shape = broadcast.getSource().getDefiningOp<vector::ShapeCastOp>();
+  if (!shape)
+    return false;
+  auto shapedTy = dyn_cast<VectorType>(shape.getType());
+  auto sourceTy = dyn_cast<VectorType>(shape.getSource().getType());
+  if (!shapedTy || shapedTy.getShape() != ArrayRef<int64_t>({16, 1}) ||
+      !sourceTy || sourceTy.getShape() != ArrayRef<int64_t>({16}) ||
+      !sourceTy.getElementType().isF32())
+    return false;
+  source = shape.getSource();
+  return true;
+}
+
+static bool matchSME2ColumnBroadcast16(Value value, Value &source) {
+  auto broadcast = value.getDefiningOp<vector::BroadcastOp>();
+  if (!broadcast)
+    return false;
+  auto sourceTy = dyn_cast<VectorType>(broadcast.getSource().getType());
+  auto resultTy = dyn_cast<VectorType>(broadcast.getType());
+  if (!sourceTy || sourceTy.getShape() != ArrayRef<int64_t>({16}) ||
+      !sourceTy.getElementType().isF32() || !resultTy ||
+      resultTy.getShape() != ArrayRef<int64_t>({16, 16}))
+    return false;
+  source = broadcast.getSource();
+  return true;
+}
+
+static bool matchSME2G128Epilogue(
+    Value loopResult, PackedSME2G128Loop::Epilogue &epilogue) {
+  if (!loopResult.hasOneUse())
+    return false;
+  auto subtract = dyn_cast<arith::SubFOp>(*loopResult.getUsers().begin());
+  if (!subtract || subtract.getLhs() != loopResult ||
+      !subtract->hasOneUse())
+    return false;
+  auto correction = subtract.getRhs().getDefiningOp<arith::MulFOp>();
+  if (!correction)
+    return false;
+  Value lhsZeroPoint;
+  Value weightedSum;
+  bool direct =
+      matchSME2RowBroadcast16(correction.getLhs(), lhsZeroPoint) &&
+      matchSME2ColumnBroadcast16(correction.getRhs(), weightedSum);
+  bool swapped =
+      matchSME2RowBroadcast16(correction.getRhs(), lhsZeroPoint) &&
+      matchSME2ColumnBroadcast16(correction.getLhs(), weightedSum);
+  if (!direct && !swapped)
+    return false;
+
+  auto finalScale = dyn_cast<arith::MulFOp>(*subtract->getUsers().begin());
+  if (!finalScale || !finalScale->hasOneUse())
+    return false;
+  Value scaleMatrix = getOtherMulOperand(finalScale, subtract.getResult());
+  auto scaleBroadcast = scaleMatrix.getDefiningOp<vector::BroadcastOp>();
+  if (!scaleBroadcast)
+    return false;
+  auto scaledRows =
+      scaleBroadcast.getSource().getDefiningOp<arith::MulFOp>();
+  if (!scaledRows)
+    return false;
+  Value rowShapeValue;
+  Value fixedScaleValue;
+  auto lhsShape = scaledRows.getLhs().getDefiningOp<vector::ShapeCastOp>();
+  auto rhsShape = scaledRows.getRhs().getDefiningOp<vector::ShapeCastOp>();
+  if (lhsShape) {
+    rowShapeValue = lhsShape.getSource();
+    fixedScaleValue = scaledRows.getRhs();
+  } else if (rhsShape) {
+    rowShapeValue = rhsShape.getSource();
+    fixedScaleValue = scaledRows.getLhs();
+  } else {
+    return false;
+  }
+  auto rowTy = dyn_cast<VectorType>(rowShapeValue.getType());
+  auto shapedTy = dyn_cast<VectorType>(
+      (lhsShape ? lhsShape : rhsShape).getResult().getType());
+  auto fixedScale = fixedScaleValue.getDefiningOp<arith::ConstantOp>();
+  auto fixedScaleAttr =
+      fixedScale ? dyn_cast<DenseFPElementsAttr>(fixedScale.getValue())
+                 : nullptr;
+  if (!rowTy || rowTy.getShape() != ArrayRef<int64_t>({16}) ||
+      !rowTy.getElementType().isF32() || !shapedTy ||
+      shapedTy.getShape() != ArrayRef<int64_t>({16, 1}) ||
+      !fixedScaleAttr || !fixedScaleAttr.isSplat() ||
+      fixedScaleAttr.getSplatValue<APFloat>().convertToDouble() != 0.0625)
+    return false;
+
+  auto trunc = dyn_cast<arith::TruncFOp>(*finalScale->getUsers().begin());
+  auto truncTy = trunc ? dyn_cast<VectorType>(trunc.getType()) : nullptr;
+  if (!trunc || !truncTy ||
+      truncTy.getShape() != ArrayRef<int64_t>({16, 16}) ||
+      !truncTy.getElementType().isBF16() ||
+      std::distance(trunc->user_begin(), trunc->user_end()) != 16)
+    return false;
+  SmallVector<vector::StoreOp, 16> stores(16);
+  for (Operation *user : trunc->getUsers()) {
+    auto extract = dyn_cast<vector::ExtractOp>(user);
+    if (!extract || !extract->hasOneUse() ||
+        !extract.getDynamicPosition().empty() ||
+        extract.getStaticPosition().size() != 1)
+      return false;
+    int64_t row = extract.getStaticPosition().front();
+    if (row < 0 || row >= 16 || stores[row])
+      return false;
+    auto store = dyn_cast<vector::StoreOp>(*extract->getUsers().begin());
+    if (!store || store.getValueToStore() != extract.getResult())
+      return false;
+    stores[row] = store;
+  }
+  if (llvm::any_of(stores, [](vector::StoreOp store) { return !store; }))
+    return false;
+
+  epilogue = {rowShapeValue, lhsZeroPoint, weightedSum, std::move(stores)};
+  return true;
+}
+
+static bool matchPackedSME2G128Loop(scf::ForOp loop,
+                                    PackedSME2G128Loop &candidate) {
+  const size_t panels = loop.getInitArgs().size();
+  if ((panels != 1 && panels != 2) || loop.getResults().size() != panels ||
+      loop.getRegionIterArgs().size() != panels ||
+      !hasOnlyReadOrNoEffects(loop))
+    return false;
+  auto yield = dyn_cast<scf::YieldOp>(loop.getBody()->getTerminator());
+  if (!yield || yield.getNumOperands() != panels)
+    return false;
+
+  candidate.loop = loop;
+  for (size_t panel = 0; panel < panels; ++panel) {
+    auto initial =
+        loop.getInitArgs()[panel].getDefiningOp<arith::ConstantOp>();
+    auto initialAttr =
+        initial ? dyn_cast<DenseFPElementsAttr>(initial.getValue()) : nullptr;
+    auto accTy = dyn_cast<VectorType>(loop.getResult(panel).getType());
+    if (!initialAttr || !initialAttr.isSplat() ||
+        initialAttr.getSplatValue<APFloat>().convertToDouble() != 0.0 ||
+        !accTy || accTy.getShape() != ArrayRef<int64_t>({16, 16}) ||
+        !accTy.getElementType().isF32())
+      return false;
+
+    cpu::DotOp dot;
+    PackedSME2G128Dot packed;
+    Value rhsScale;
+    if (!matchPackedSME2G128Contribution(
+            yield.getOperand(panel), loop.getRegionIterArgs()[panel], dot,
+            packed, rhsScale) ||
+        (candidate.rhsScale && candidate.rhsScale != rhsScale) ||
+        !canClonePackedLoopValue(packed.lhsPacked.memRef, loop) ||
+        !canClonePackedLoopValue(packed.rhsPacked.memRef, loop) ||
+        !canClonePackedLoopValue(rhsScale, loop))
+      return false;
+    auto scaleLoad = rhsScale.getDefiningOp<vector::LoadOp>();
+    if (!canClonePackedLoopValue(scaleLoad.getBase(), loop))
+      return false;
+    for (Value index : scaleLoad.getIndices())
+      if (!canClonePackedLoopValue(index, loop))
+        return false;
+    for (Value index : packed.lhsPacked.indices)
+      if (!canClonePackedLoopValue(index, loop))
+        return false;
+    for (Value index : packed.rhsPacked.indices)
+      if (!canClonePackedLoopValue(index, loop))
+        return false;
+    if (!candidate.packed.empty() &&
+        (candidate.packed.front().rhsPacked.memRef != packed.rhsPacked.memRef ||
+         !llvm::equal(candidate.packed.front().rhsPacked.indices,
+                      packed.rhsPacked.indices)))
+      return false;
+
+    candidate.dots.push_back(dot);
+    candidate.packed.push_back(packed);
+    candidate.rhsScale = rhsScale;
+    PackedSME2G128Loop::Epilogue epilogue;
+    if (!matchSME2G128Epilogue(loop.getResult(panel), epilogue))
+      return false;
+    if (!candidate.epilogues.empty() &&
+        candidate.epilogues.front().weightedSum != epilogue.weightedSum)
+      return false;
+    candidate.epilogues.push_back(std::move(epilogue));
+  }
+  return true;
+}
+
+static LogicalResult convertPackedSME2G128Loop(
+    PackedSME2G128Loop &candidate, PatternRewriter &rewriter) {
+  scf::ForOp oldLoop = candidate.loop;
+  Location loc = oldLoop.getLoc();
+  Type i1Ty = rewriter.getI1Type();
+  Type i32Ty = rewriter.getI32Type();
+  Type f32Ty = rewriter.getF32Type();
+  Type nxv16i1Ty = VectorType::get({16}, i1Ty, {true});
+  Type nxv4i1Ty = VectorType::get({4}, i1Ty, {true});
+  Type nxv4i32Ty = VectorType::get({4}, i32Ty, {true});
+  Type nxv4f32Ty = VectorType::get({4}, f32Ty, {true});
+  auto i32 = [&](int32_t value) {
+    return LLVM::ConstantOp::create(rewriter, loc, i32Ty,
+                                    rewriter.getI32IntegerAttr(value));
+  };
+
+  rewriter.setInsertionPoint(oldLoop);
+  Value predicate8 = LLVM::CallIntrinsicOp::create(
+                         rewriter, loc, nxv16i1Ty,
+                         StringAttr::get(rewriter.getContext(),
+                                         "llvm.aarch64.sve.ptrue.nxv16i1"),
+                         ValueRange{i32(31)})
+                         .getResult(0);
+  Value predicate32 = LLVM::CallIntrinsicOp::create(
+                          rewriter, loc, nxv4i1Ty,
+                          StringAttr::get(rewriter.getContext(),
+                                          "llvm.aarch64.sve.ptrue.nxv4i1"),
+                          ValueRange{i32(31)})
+                          .getResult(0);
+  StringAttr zeroZA = StringAttr::get(rewriter.getContext(),
+                                      "llvm.aarch64.sme.zero");
+  // ZA2 owns the FP32 accumulator.  A full clear happens once per output
+  // tile; only transient integer ZA0 is cleared inside the group loop.
+  LLVM::CallIntrinsicOp::create(rewriter, loc, zeroZA,
+                                ValueRange{i32(255)});
+
+  auto newLoop = scf::ForOp::create(
+      rewriter, loc, oldLoop.getLowerBound(), oldLoop.getUpperBound(),
+      oldLoop.getStep());
+  IRMapping mapping;
+  mapping.map(oldLoop.getInductionVar(), newLoop.getInductionVar());
+  rewriter.setInsertionPointToStart(newLoop.getBody());
+
+  SmallVector<PackedSME2G128Dot, 2> packedPanels(candidate.packed);
+  for (PackedSME2G128Dot &packed : packedPanels) {
+    packed.lhsPacked.memRef = clonePackedLoopValue(
+        packed.lhsPacked.memRef, oldLoop, mapping, rewriter);
+    for (Value &index : packed.lhsPacked.indices)
+      index = clonePackedLoopValue(index, oldLoop, mapping, rewriter);
+    packed.rhsPacked.memRef = clonePackedLoopValue(
+        packed.rhsPacked.memRef, oldLoop, mapping, rewriter);
+    for (Value &index : packed.rhsPacked.indices)
+      index = clonePackedLoopValue(index, oldLoop, mapping, rewriter);
+  }
+  auto oldScaleLoad = candidate.rhsScale.getDefiningOp<vector::LoadOp>();
+  Value scaleBase = clonePackedLoopValue(oldScaleLoad.getBase(), oldLoop,
+                                         mapping, rewriter);
+  SmallVector<Value> scaleIndices(oldScaleLoad.getIndices());
+  for (Value &index : scaleIndices)
+    index = clonePackedLoopValue(index, oldLoop, mapping, rewriter);
+
+  // ZERO mask 0x11 covers ZA0.S; 0x33 covers ZA0.S and ZA1.S.  Neither
+  // touches persistent FP32 accumulators ZA2.S and ZA3.S.
+  LLVM::CallIntrinsicOp::create(rewriter, loc, zeroZA,
+                                ValueRange{i32(packedPanels.size() == 2
+                                                   ? 0x33
+                                                   : 0x11)});
+  emitPackedSME2G128MOPAs(loc, packedPanels, predicate8, rewriter);
+
+  Value undefScale = LLVM::UndefOp::create(rewriter, loc, nxv4f32Ty);
+  Value scalableScale = vector::LoadOp::create(
+      rewriter, loc, cast<VectorType>(nxv4f32Ty), scaleBase, scaleIndices);
+  auto iRowsTy = LLVM::LLVMStructType::getLiteral(
+      rewriter.getContext(),
+      SmallVector<Type>{nxv4i32Ty, nxv4i32Ty, nxv4i32Ty, nxv4i32Ty});
+  auto fRowsTy = LLVM::LLVMStructType::getLiteral(
+      rewriter.getContext(),
+      SmallVector<Type>{nxv4f32Ty, nxv4f32Ty, nxv4f32Ty, nxv4f32Ty});
+  StringAttr readI = StringAttr::get(
+      rewriter.getContext(), "llvm.aarch64.sme.read.hor.vg4.nxv4i32");
+  StringAttr readF = StringAttr::get(
+      rewriter.getContext(), "llvm.aarch64.sme.read.hor.vg4.nxv4f32");
+  StringAttr scvtf = StringAttr::get(
+      rewriter.getContext(), "llvm.aarch64.sve.scvtf.nxv4f32.nxv4i32");
+  StringAttr fmla = StringAttr::get(
+      rewriter.getContext(), "llvm.aarch64.sve.fmla.u.nxv4f32");
+  StringAttr writeF = StringAttr::get(
+      rewriter.getContext(), "llvm.aarch64.sme.write.hor.vg4.nxv4f32");
+  for (auto [panel, unused] : llvm::enumerate(packedPanels)) {
+    (void)unused;
+    for (int32_t slice : {0, 4, 8, 12}) {
+      Value qRows = LLVM::CallIntrinsicOp::create(
+                        rewriter, loc, iRowsTy, readI,
+                        ValueRange{i32(panel), i32(slice)})
+                        .getResult(0);
+      Value oldRows = LLVM::CallIntrinsicOp::create(
+                          rewriter, loc, fRowsTy, readF,
+                          ValueRange{i32(panel + 2), i32(slice)})
+                          .getResult(0);
+      SmallVector<Value, 4> nextRows;
+      for (int64_t lane = 0; lane < 4; ++lane) {
+        Value qRow =
+            LLVM::ExtractValueOp::create(rewriter, loc, qRows, lane);
+        Value oldRow =
+            LLVM::ExtractValueOp::create(rewriter, loc, oldRows, lane);
+        Value converted = LLVM::CallIntrinsicOp::create(
+                              rewriter, loc, nxv4f32Ty, scvtf,
+                              ValueRange{undefScale, predicate32, qRow})
+                              .getResult(0);
+        nextRows.push_back(LLVM::CallIntrinsicOp::create(
+                               rewriter, loc, nxv4f32Ty, fmla,
+                               ValueRange{predicate32, oldRow, converted,
+                                          scalableScale})
+                               .getResult(0));
+      }
+      LLVM::CallIntrinsicOp::create(
+          rewriter, loc, writeF,
+          ValueRange{i32(panel + 2), i32(slice), nextRows[0], nextRows[1],
+                     nextRows[2], nextRows[3]});
+    }
+  }
+
+  // Finalize one ZA row immediately at the original row-store site.  Keeping
+  // the generic vector<16x16xf32> epilogue would materialize both tiles in
+  // general SVE registers and spill roughly 200 vectors per dual-M kernel.
+  StringAttr readRow = StringAttr::get(
+      rewriter.getContext(), "llvm.aarch64.sme.read.horiz.nxv4f32");
+  StringAttr fmls = StringAttr::get(
+      rewriter.getContext(), "llvm.aarch64.sve.fmls.u.nxv4f32");
+  for (auto [panel, epilogue] : llvm::enumerate(candidate.epilogues)) {
+    auto weightedLoad =
+        epilogue.weightedSum.getDefiningOp<vector::LoadOp>();
+    assert(weightedLoad && "matched SME2 weighted sum must be a vector load");
+    rewriter.setInsertionPoint(epilogue.stores.front());
+    Value weightedSum = vector::LoadOp::create(
+        rewriter, loc, cast<VectorType>(nxv4f32Ty), weightedLoad.getBase(),
+        weightedLoad.getIndices());
+    for (int32_t row = 0; row < 16; ++row) {
+      vector::StoreOp oldStore = epilogue.stores[row];
+      rewriter.setInsertionPoint(oldStore);
+      Value passthrough = LLVM::UndefOp::create(rewriter, loc, nxv4f32Ty);
+      Value accumulated = LLVM::CallIntrinsicOp::create(
+                              rewriter, loc, nxv4f32Ty, readRow,
+                              ValueRange{passthrough, predicate32,
+                                         i32(panel + 2), i32(row)})
+                              .getResult(0);
+      Value zeroPoint = vector::ExtractOp::create(
+          rewriter, loc, epilogue.lhsZeroPoint, row);
+      Value zeroPointVector = vector::BroadcastOp::create(
+          rewriter, loc, cast<VectorType>(nxv4f32Ty), zeroPoint);
+      Value corrected = LLVM::CallIntrinsicOp::create(
+                            rewriter, loc, nxv4f32Ty, fmls,
+                            ValueRange{predicate32, accumulated, weightedSum,
+                                       zeroPointVector})
+                            .getResult(0);
+      Value lhsScale =
+          vector::ExtractOp::create(rewriter, loc, epilogue.lhsScale, row);
+      Value oneSixteenth = arith::ConstantFloatOp::create(
+          rewriter, loc, cast<FloatType>(f32Ty), APFloat(0.0625f));
+      Value scaledLhs =
+          arith::MulFOp::create(rewriter, loc, lhsScale, oneSixteenth);
+      Value scaleVector = vector::BroadcastOp::create(
+          rewriter, loc, cast<VectorType>(nxv4f32Ty), scaledLhs);
+      Value scaled =
+          arith::MulFOp::create(rewriter, loc, corrected, scaleVector);
+      Value converted =
+          convertSME2ScalableF32ToBF16(loc, scaled, rewriter);
+      vector::StoreOp::create(rewriter, loc, converted, oldStore.getBase(),
+                              oldStore.getIndices());
+      rewriter.eraseOp(oldStore);
+    }
+  }
+  for (auto [result, initial] :
+       llvm::zip(oldLoop.getResults(), oldLoop.getInitArgs()))
+    rewriter.replaceAllUsesWith(result, initial);
+  rewriter.eraseOp(oldLoop);
+  return success();
+}
+
+// Dynamic fixed-vector FP32->BF16 truncation is not legalizable by LLVM's
+// ordinary AArch64 SelectionDAG while the function is in streaming mode and
+// non-streaming SVE is deliberately disabled.  Use the architectural
+// streaming conversion directly.  FCVT writes converted values to alternating
+// BF16 lanes; UZP1 compacts them before extraction back to Triton's fixed row.
+static Value convertSME2ScalableF32ToBF16(Location loc, Value source,
+                                          PatternRewriter &rewriter) {
+  Type i1Ty = rewriter.getI1Type();
+  Type bf16Ty = rewriter.getBF16Type();
+  Type nxv4i1Ty = VectorType::get({4}, i1Ty, {true});
+  Type nxv8bf16Ty = VectorType::get({8}, bf16Ty, {true});
+  auto v16bf16Ty = VectorType::get({16}, bf16Ty);
+  Value all = LLVM::CallIntrinsicOp::create(
+                  rewriter, loc, nxv4i1Ty,
+                  StringAttr::get(rewriter.getContext(),
+                                  "llvm.aarch64.sve.ptrue.nxv4i1"),
+                  ValueRange{LLVM::ConstantOp::create(
+                      rewriter, loc, rewriter.getI32Type(),
+                      rewriter.getI32IntegerAttr(31))})
+                  .getResult(0);
+  Value undefBF16 = LLVM::UndefOp::create(rewriter, loc, nxv8bf16Ty);
+  Value converted = LLVM::CallIntrinsicOp::create(
+                        rewriter, loc, nxv8bf16Ty,
+                        StringAttr::get(
+                            rewriter.getContext(),
+                            "llvm.aarch64.sve.fcvt.bf16f32.v2"),
+                        ValueRange{undefBF16, all, source})
+                        .getResult(0);
+  Value packed = LLVM::CallIntrinsicOp::create(
+                     rewriter, loc, nxv8bf16Ty,
+                     StringAttr::get(rewriter.getContext(),
+                                     "llvm.aarch64.sve.uzp1.nxv8bf16"),
+                     ValueRange{converted, converted})
+                     .getResult(0);
+  Value zero = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(),
+                                        rewriter.getI64IntegerAttr(0));
+  return LLVM::CallIntrinsicOp::create(
+             rewriter, loc, v16bf16Ty,
+             StringAttr::get(rewriter.getContext(),
+                             "llvm.vector.extract.v16bf16.nxv8bf16"),
+             ValueRange{packed, zero})
+      .getResult(0);
+}
+
+static Value convertSME2F32RowToBF16(Location loc, Value source,
+                                     PatternRewriter &rewriter) {
+  Type f32Ty = rewriter.getF32Type();
+  Type nxv4f32Ty = VectorType::get({4}, f32Ty, {true});
+  Value undefF32 = LLVM::UndefOp::create(rewriter, loc, nxv4f32Ty);
+  Value zero = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(),
+                                        rewriter.getI64IntegerAttr(0));
+  Value scalableF32 = LLVM::CallIntrinsicOp::create(
+                          rewriter, loc, nxv4f32Ty,
+                          StringAttr::get(
+                              rewriter.getContext(),
+                              "llvm.vector.insert.nxv4f32.v16f32"),
+                          ValueRange{undefF32, source, zero})
+                          .getResult(0);
+  return convertSME2ScalableF32ToBF16(loc, scalableF32, rewriter);
+}
+
+static LogicalResult convertSME2BF16Trunc(arith::TruncFOp op,
+                                          PatternRewriter &rewriter) {
+  auto sourceTy = dyn_cast<VectorType>(op.getIn().getType());
+  auto resultTy = dyn_cast<VectorType>(op.getType());
+  if (!sourceTy || !resultTy || !sourceTy.getElementType().isF32() ||
+      !resultTy.getElementType().isBF16() ||
+      sourceTy.getShape() != resultTy.getShape())
+    return failure();
+
+  Location loc = op.getLoc();
+  if (sourceTy.getShape() == ArrayRef<int64_t>({16})) {
+    rewriter.replaceOp(op,
+                       convertSME2F32RowToBF16(loc, op.getIn(), rewriter));
+    return success();
+  }
+  if (sourceTy.getShape() != ArrayRef<int64_t>({16, 16}))
+    return failure();
+
+  Value result = arith::ConstantOp::create(rewriter, loc, resultTy,
+                                           rewriter.getZeroAttr(resultTy));
+  for (int64_t row = 0; row < 16; ++row) {
+    Value sourceRow =
+        vector::ExtractOp::create(rewriter, loc, op.getIn(), row);
+    Value converted = convertSME2F32RowToBF16(loc, sourceRow, rewriter);
+    result =
+        vector::InsertOp::create(rewriter, loc, converted, result, row);
+  }
+  rewriter.replaceOp(op, result);
+  return success();
+}
+
+// Packed-loop rewrites rebuild only the values needed by the SME2 lowering
+// and then erase the original loop.  That is legal only when the
 // old body has no observable effect other than reading its inputs.  Unknown
 // effects are rejected as well: silently dropping a store, atomic or call is a
 // miscompile even when the dot/layout graph itself is an exact match.
@@ -744,6 +1535,76 @@ static bool matchSplatIntegerConstant(Value value, int64_t expected) {
     return false;
   APInt splat = elements.getSplatValue<APInt>();
   return splat.getBitWidth() <= 64 && splat.getSExtValue() == expected;
+}
+
+static bool matchPackedSME2G128Dot(cpu::DotOp op,
+                                   PackedSME2G128Dot &candidate) {
+  auto lhsShape = op.getA().getDefiningOp<vector::ShapeCastOp>();
+  if (!lhsShape)
+    return false;
+  auto lhsTranspose =
+      lhsShape.getSource().getDefiningOp<vector::TransposeOp>();
+  if (!lhsTranspose || lhsTranspose.getPermutation() !=
+                           ArrayRef<int64_t>({2, 0, 1, 3}))
+    return false;
+  auto lhsPhysicalShape =
+      lhsTranspose.getVector().getDefiningOp<vector::ShapeCastOp>();
+  if (!lhsPhysicalShape)
+    return false;
+  auto lhsPhysicalTy =
+      dyn_cast<VectorType>(lhsPhysicalShape.getResult().getType());
+  if (!lhsPhysicalTy || lhsPhysicalTy.getShape() !=
+                            ArrayRef<int64_t>({4, 8, 16, 4}) ||
+      !lhsPhysicalTy.getElementType().isInteger(8))
+    return false;
+  auto lhsLoad = lhsPhysicalShape.getSource().getDefiningOp<vector::LoadOp>();
+  if (!lhsLoad)
+    return false;
+
+  auto rhsShape = op.getB().getDefiningOp<vector::ShapeCastOp>();
+  if (!rhsShape)
+    return false;
+  auto rhsTranspose =
+      rhsShape.getSource().getDefiningOp<vector::TransposeOp>();
+  if (!rhsTranspose || rhsTranspose.getPermutation() !=
+                           ArrayRef<int64_t>({0, 1, 3, 2}))
+    return false;
+  auto interleave =
+      rhsTranspose.getVector().getDefiningOp<vector::InterleaveOp>();
+  if (!interleave)
+    return false;
+  auto lowShift = interleave.getLhs().getDefiningOp<arith::ShLIOp>();
+  auto highMask = interleave.getRhs().getDefiningOp<arith::AndIOp>();
+  if (!lowShift || !highMask || lowShift.getLhs() != highMask.getLhs() ||
+      !matchSplatIntegerConstant(lowShift.getRhs(), 4) ||
+      !matchSplatIntegerConstant(highMask.getRhs(), -16))
+    return false;
+  auto rhsPhysicalShape =
+      lowShift.getLhs().getDefiningOp<vector::ShapeCastOp>();
+  if (!rhsPhysicalShape)
+    return false;
+  auto rhsPhysicalTy =
+      dyn_cast<VectorType>(rhsPhysicalShape.getResult().getType());
+  if (!rhsPhysicalTy || rhsPhysicalTy.getShape() !=
+                            ArrayRef<int64_t>({4, 8, 16, 2}) ||
+      !rhsPhysicalTy.getElementType().isInteger(8))
+    return false;
+  auto rhsLoad = rhsPhysicalShape.getSource().getDefiningOp<vector::LoadOp>();
+  if (!rhsLoad || lhsLoad.getIndices().empty() || rhsLoad.getIndices().empty())
+    return false;
+
+  auto lhsMemRefTy = dyn_cast<MemRefType>(lhsLoad.getBase().getType());
+  auto rhsMemRefTy = dyn_cast<MemRefType>(rhsLoad.getBase().getType());
+  if (!lhsMemRefTy || !rhsMemRefTy ||
+      !lhsMemRefTy.getElementType().isInteger(8) ||
+      !rhsMemRefTy.getElementType().isInteger(8))
+    return false;
+
+  candidate.lhsPacked = {
+      lhsLoad.getBase(), SmallVector<Value>(lhsLoad.getIndices())};
+  candidate.rhsPacked = {
+      rhsLoad.getBase(), SmallVector<Value>(rhsLoad.getIndices())};
+  return true;
 }
 
 static bool matchPackedQ4M4Dot(cpu::DotOp op, PackedQ4M4Dot &candidate) {
@@ -2413,16 +3274,218 @@ static LogicalResult convertCandidate(SVE2I8MMCandidate &candidate,
   return success();
 }
 
+// Full-K signed W8 panels expressed using ordinary load/reshape/transpose/dot.
+// TTIR combine folds `acc += dot(a,b,0)` into `dot(a,b,acc)`, so the zero-C
+// standalone matcher cannot handle this loop. Keep its integer accumulator in
+// ZA across all K groups instead of falling back or spilling it every G128.
+static bool convertPackedW8SME2Loop(scf::ForOp oldLoop,
+                                   PatternRewriter &rewriter) {
+  const unsigned tiles = oldLoop.getNumResults();
+  if (tiles < 1 || tiles > 4 || oldLoop.getNumRegionIterArgs() != tiles ||
+      !llvm::all_of(oldLoop.getInitArgs(), [](Value v) {
+        return matchSplatIntegerConstant(v, 0);
+      }) ||
+      !hasOnlyReadOrNoEffects(oldLoop))
+    return false;
+  auto yield = dyn_cast<scf::YieldOp>(oldLoop.getBody()->getTerminator());
+  if (!yield || yield.getNumOperands() != tiles)
+    return false;
+  SmallVector<cpu::DotOp, 4> dots;
+  for (unsigned tile = 0; tile < tiles; ++tile) {
+    auto dot = yield.getOperand(tile).getDefiningOp<cpu::DotOp>();
+    if (!dot || dot->getBlock() != oldLoop.getBody() ||
+        dot.getC() != oldLoop.getRegionIterArgs()[tile] ||
+        !dot->hasOneUse() || !dot.getC().hasOneUse())
+      return false;
+    auto aTy = dyn_cast<VectorType>(dot.getA().getType());
+    auto bTy = dyn_cast<VectorType>(dot.getB().getType());
+    auto cTy = dyn_cast<VectorType>(dot.getC().getType());
+    if (!aTy || !bTy || !cTy ||
+        aTy.getShape() != ArrayRef<int64_t>({16, 128}) ||
+        bTy.getShape() != ArrayRef<int64_t>({128, 16}) ||
+        cTy.getShape() != ArrayRef<int64_t>({16, 16}) ||
+        !aTy.getElementType().isInteger(8) ||
+        !bTy.getElementType().isInteger(8) ||
+        !cTy.getElementType().isInteger(32))
+      return false;
+    dots.push_back(dot);
+  }
+  unsigned dotCount = 0;
+  oldLoop.walk([&](cpu::DotOp) { ++dotCount; });
+  if (dotCount != tiles)
+    return false;
+
+  auto panel = [&](Value value, ArrayRef<int64_t> permutation) -> MemBuffer {
+    auto logical = value.getDefiningOp<vector::ShapeCastOp>();
+    if (!logical)
+      return {};
+    auto transpose = logical.getSource().getDefiningOp<vector::TransposeOp>();
+    if (!transpose || transpose.getPermutation() != permutation)
+      return {};
+    auto physical = transpose.getVector().getDefiningOp<vector::ShapeCastOp>();
+    if (!physical || cast<VectorType>(physical.getType()).getShape() !=
+                         ArrayRef<int64_t>({32, 16, 4}))
+      return {};
+    auto load = physical.getSource().getDefiningOp<vector::LoadOp>();
+    if (!load || load.getIndices().size() != 1 ||
+        cast<VectorType>(load.getType()).getShape() !=
+            ArrayRef<int64_t>({2048}))
+      return {};
+    MemBuffer result{load.getBase(), SmallVector<Value>(load.getIndices())};
+    if (!canClonePackedLoopValue(result.memRef, oldLoop) ||
+        !llvm::all_of(result.indices, [&](Value index) {
+          return canClonePackedLoopValue(index, oldLoop);
+        }))
+      return {};
+    return result;
+  };
+  SmallVector<MemBuffer, 4> aPanels, bPanels;
+  for (cpu::DotOp dot : dots) {
+    MemBuffer a = panel(dot.getA(), {1, 0, 2});
+    MemBuffer b = panel(dot.getB(), {0, 2, 1});
+    if (a.empty() || b.empty())
+      return false;
+    aPanels.push_back(a);
+    bPanels.push_back(b);
+  }
+
+  Location loc = oldLoop.getLoc();
+  auto i32Ty = rewriter.getI32Type();
+  auto cTy = VectorType::get({16, 16}, i32Ty);
+  auto p8Ty = VectorType::get({16}, rewriter.getI1Type(), {true});
+  auto p32Ty = VectorType::get({4}, rewriter.getI1Type(), {true});
+  auto z8Ty = VectorType::get({16}, rewriter.getI8Type(), {true});
+  auto z32Ty = VectorType::get({4}, i32Ty, {true});
+  auto i32 = [&](int32_t v) {
+    return LLVM::ConstantOp::create(rewriter, loc, i32Ty,
+                                    rewriter.getI32IntegerAttr(v));
+  };
+  auto intrinsic = [&](StringRef name) {
+    return StringAttr::get(rewriter.getContext(), name);
+  };
+  rewriter.setInsertionPoint(oldLoop);
+  Value p8 = LLVM::CallIntrinsicOp::create(
+      rewriter, loc, p8Ty, intrinsic("llvm.aarch64.sve.ptrue.nxv16i1"),
+      ValueRange{i32(31)}).getResult(0);
+  Value p32 = LLVM::CallIntrinsicOp::create(
+      rewriter, loc, p32Ty, intrinsic("llvm.aarch64.sve.ptrue.nxv4i1"),
+      ValueRange{i32(31)}).getResult(0);
+  LLVM::CallIntrinsicOp::create(rewriter, loc,
+      intrinsic("llvm.aarch64.sme.zero"), ValueRange{i32(255)});
+  auto loop = scf::ForOp::create(rewriter, loc, oldLoop.getLowerBound(),
+                                oldLoop.getUpperBound(), oldLoop.getStep());
+  IRMapping mapping;
+  mapping.map(oldLoop.getInductionVar(), loop.getInductionVar());
+  rewriter.setInsertionPointToStart(loop.getBody());
+  for (unsigned tile = 0; tile < tiles; ++tile) {
+    for (MemBuffer *buf : {&aPanels[tile], &bPanels[tile]}) {
+      buf->memRef = clonePackedLoopValue(buf->memRef, oldLoop, mapping, rewriter);
+      for (Value &index : buf->indices)
+        index = clonePackedLoopValue(index, oldLoop, mapping, rewriter);
+    }
+  }
+  // Each physical 64-byte slice already contains sixteen rows/columns x K4.
+  // No logical 16x128 operand or transpose is materialized in vector registers.
+  for (int64_t k4 = 0; k4 < 32; ++k4) {
+    for (unsigned tile = 0; tile < tiles; ++tile) {
+      MemBuffer &a = aPanels[tile], &b = bPanels[tile];
+      SmallVector<Value> ai(a.indices), bi(b.indices);
+      ai.back() = shiftIndex(loc, ai.back(), k4 * 64, rewriter);
+      bi.back() = shiftIndex(loc, bi.back(), k4 * 64, rewriter);
+      Value av = vector::LoadOp::create(rewriter, loc, z8Ty, a.memRef, ai);
+      Value bv = vector::LoadOp::create(rewriter, loc, z8Ty, b.memRef, bi);
+      LLVM::CallIntrinsicOp::create(rewriter, loc,
+          intrinsic("llvm.aarch64.sme.smopa.wide.nxv16i8"),
+          ValueRange{i32(tile), p8, p8, av, bv});
+    }
+  }
+  rewriter.setInsertionPointAfter(loop);
+  SmallVector<Value, 4> results;
+  for (unsigned tile = 0; tile < tiles; ++tile) {
+    Value result = arith::ConstantOp::create(rewriter, loc, cTy,
+                                             rewriter.getZeroAttr(cTy));
+    for (int32_t row = 0; row < 16; ++row) {
+      Value undef = LLVM::UndefOp::create(rewriter, loc, z32Ty);
+      Value value = LLVM::CallIntrinsicOp::create(rewriter, loc, z32Ty,
+          intrinsic("llvm.aarch64.sme.read.horiz.nxv4i32"),
+          ValueRange{undef, p32, i32(tile), i32(row)}).getResult(0);
+      Value fixed = extractFixedFromScalable(loc, value,
+          VectorType::get({16}, i32Ty), rewriter);
+      result = vector::InsertOp::create(rewriter, loc, fixed, result, row);
+    }
+    results.push_back(result);
+  }
+  rewriter.replaceOp(oldLoop, results);
+  return true;
+}
+
 struct ConvertDotToSVE2I8MM
     : public triton::cpu::impl::ConvertDotToSVE2I8MMBase<ConvertDotToSVE2I8MM> {
   ConvertDotToSVE2I8MM() = default;
   explicit ConvertDotToSVE2I8MM(bool fixedOnlyValue) {
     this->fixedOnly = fixedOnlyValue;
   }
+  ConvertDotToSVE2I8MM(bool fixedOnlyValue, bool enableSME2Value) {
+    this->fixedOnly = fixedOnlyValue;
+    this->enableSME2 = enableSME2Value;
+  }
 
   void runOnOperation() override {
     MLIRContext *context = &getContext();
     ModuleOp mod = getOperation();
+
+    if (this->enableSME2) {
+      SmallVector<scf::ForOp, 4> w8Loops;
+      mod.walk<WalkOrder::PreOrder>([&](scf::ForOp loop) { w8Loops.push_back(loop); });
+      // Innermost first: do not retain handles to nested loops erased by an
+      // enclosing rewrite. The matcher accepts exactly one direct dot.
+      for (scf::ForOp loop : llvm::reverse(w8Loops)) {
+        PatternRewriter rewriter(context);
+        (void)convertPackedW8SME2Loop(loop, rewriter);
+      }
+      // Fuse the groupwise FP32 accumulation before lowering standalone dots;
+      // otherwise replacing the dot destroys the enclosing loop pattern and
+      // forces every G128 group through general vector registers.
+      SmallVector<PackedSME2G128Loop, 2> sme2Loops;
+      mod.walk([&](scf::ForOp loop) {
+        PackedSME2G128Loop candidate;
+        if (matchPackedSME2G128Loop(loop, candidate))
+          sme2Loops.push_back(std::move(candidate));
+        return WalkResult::advance();
+      });
+      for (PackedSME2G128Loop &candidate : sme2Loops) {
+        PatternRewriter rewriter(context);
+        rewriter.setInsertionPoint(candidate.loop);
+        if (failed(convertPackedSME2G128Loop(candidate, rewriter)))
+          candidate.loop.emitRemark("SME2 G128 group-loop fusion skipped");
+      }
+
+      SmallVector<cpu::DotOp, 2> sme2Dots;
+      mod.walk([&](cpu::DotOp op) {
+        if (isSME2G128Dot(op))
+          sme2Dots.push_back(op);
+        return WalkResult::advance();
+      });
+      for (cpu::DotOp op : sme2Dots) {
+        PatternRewriter rewriter(context);
+        rewriter.setInsertionPoint(op);
+        if (failed(convertSME2G128Dot(op, rewriter)))
+          op.emitRemark("SME2 G128 ZA/SMOPA lowering skipped");
+      }
+
+      SmallVector<arith::TruncFOp, 2> bf16Truncs;
+      mod.walk([&](arith::TruncFOp op) {
+        auto resultTy = dyn_cast<VectorType>(op.getType());
+        if (resultTy && resultTy.getElementType().isBF16())
+          bf16Truncs.push_back(op);
+        return WalkResult::advance();
+      });
+      for (arith::TruncFOp op : bf16Truncs) {
+        PatternRewriter rewriter(context);
+        rewriter.setInsertionPoint(op);
+        (void)convertSME2BF16Trunc(op, rewriter);
+      }
+    }
 
     // On fixed-width Arm, free the Neon register file before collecting dot
     // candidates.  The rewrite clones the nested dots, so all later matching
@@ -2603,6 +3666,11 @@ std::unique_ptr<OperationPass<ModuleOp>> createConvertDotToSVE2I8MM() {
 std::unique_ptr<OperationPass<ModuleOp>>
 createConvertDotToSVE2I8MM(bool fixedOnly) {
   return std::make_unique<ConvertDotToSVE2I8MM>(fixedOnly);
+}
+
+std::unique_ptr<OperationPass<ModuleOp>>
+createConvertDotToSVE2I8MM(bool fixedOnly, bool enableSME2) {
+  return std::make_unique<ConvertDotToSVE2I8MM>(fixedOnly, enableSME2);
 }
 
 } // namespace cpu

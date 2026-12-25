@@ -4,7 +4,38 @@ import pytest
 
 from triton.backends.cpu import target_info
 from triton.backends.cpu import compiler as cpu_compiler
-from triton.backends.cpu.compiler import CPUBackend, _normalize_darwin_aarch64_assembly
+from triton.backends.cpu.compiler import (
+    CPUBackend,
+    CPUOptions,
+    _normalize_darwin_aarch64_assembly,
+    _validate_darwin_streaming_assembly,
+)
+
+
+@pytest.mark.parametrize("options", [dict(sme_vector_bits=512),
+                                   dict(enable_sme2=True, sme_vector_bits=128)])
+def test_fixed_sme_vector_length_requires_explicit_supported_target(options):
+    with pytest.raises(ValueError, match="sme_vector_bits"):
+        CPUOptions(**options)
+
+
+@pytest.mark.parametrize("assembly", [
+    "smstart za\nmov z0.s, #0\nsmstart sm",
+    "ptrue p0.s\nsmstart sm",
+    "smstart sm\nptrue p0.s\nsmstop sm\nstr z0, [x0]",
+])
+def test_reject_apple_non_streaming_sve_leakage(assembly):
+    with pytest.raises(RuntimeError, match="Unsafe non-streaming SVE"):
+        _validate_darwin_streaming_assembly(assembly)
+
+
+def test_accept_apple_streaming_regions_and_scalar_prologue():
+    _validate_darwin_streaming_assembly(
+        "_kernel:\naddsvl sp, sp, #-1\nsmstart za\nsmstart sm\n"
+        "ptrue p0.b\nld1b { z1.b }, p0/z, [x0]\n"
+        "smopa za0.s, p0/m, p0/m, z1.b, z2.b\nsmstop sm\n"
+        "smstop za\nldr q0, [sp]\nret\n"
+    )
 
 
 def test_parse_linux_cpuinfo_uses_features_common_to_all_cpus():
@@ -79,6 +110,8 @@ def test_supplement_aarch64_features_uses_darwin_sysctl(monkeypatch):
         "hw.optional.arm.FEAT_FP16": True,
         "hw.optional.arm.FEAT_BF16": True,
         "hw.optional.arm.FEAT_I8MM": True,
+        "hw.optional.arm.FEAT_SME": True,
+        "hw.optional.arm.FEAT_SME2": True,
     }
 
     def run(command, **_kwargs):
@@ -91,6 +124,8 @@ def test_supplement_aarch64_features_uses_darwin_sysctl(monkeypatch):
         "fullfp16",
         "bf16",
         "i8mm",
+        "sme",
+        "sme2",
     }
 
 
@@ -222,6 +257,47 @@ def test_streaming_features_are_not_implicitly_enabled(monkeypatch, sve_vector_b
     expected_prefix = "+" if sve_vector_bits == 128 else "-"
     assert f"{expected_prefix}sve" in target_features
     assert f"{expected_prefix}sve2" in target_features
+
+
+def test_sme2_is_enabled_only_for_an_opted_in_kernel(monkeypatch):
+    backend = object.__new__(CPUBackend)
+    backend.cpu_arch = "aarch64"
+    backend.cpu_features = {
+        "neon",
+        "dotprod",
+        "i8mm",
+        "sme",
+        "sme2",
+    }
+    backend.sve_vector_bits = 0
+    backend.sme_max_bits = 512
+    options = CPUOptions(enable_sme2=True)
+    monkeypatch.setattr(cpu_compiler.platform, "system", lambda: "Darwin")
+
+    ordinary = set(backend.llvm_target_features().split(","))
+    streaming = set(backend.llvm_target_features(options).split(","))
+    assert "+sme" not in ordinary and "+sme2" not in ordinary
+    assert {"+sme", "+sme2", "-sve", "-sve2"} <= streaming
+    assert backend.arm_assembler_flags(options) == [
+        "-march=armv9.2-a+sme2+nosve"
+    ]
+
+
+@pytest.mark.parametrize("system,features,bits", [
+    ("Linux", {"sve2", "i8mm"}, 0),
+    ("Linux", {"sme2"}, 512),
+    ("Darwin", {"sme2"}, 0),
+    ("Darwin", {"sme2"}, 256),
+    ("Darwin", {"neon"}, 512),
+])
+def test_sme2_fails_before_lowering_on_unsupported_hosts(monkeypatch, system, features, bits):
+    backend = object.__new__(CPUBackend)
+    backend.cpu_arch, backend.cpu_name = "aarch64", "generic"
+    backend.cpu_features, backend.sme_max_bits = features, bits
+    monkeypatch.setattr(cpu_compiler.platform, "system", lambda: system)
+    with pytest.raises(RuntimeError, match="Apple Arm SME2"):
+        backend.parse_options({"enable_sme2": True})
+    assert not backend.parse_options({}).enable_sme2
 
 
 def test_normalize_darwin_aarch64_smmla_syntax():

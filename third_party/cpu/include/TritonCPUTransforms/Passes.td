@@ -163,6 +163,9 @@ def ConvertDotToSVE2I8MM
         Option<"fixedOnly", "fixed-only",
                "bool", /*default*/"false",
                "Only run fixed-width M1/Q4/Q8 SDOT/SMMLA fusions.">,
+        Option<"enableSME2", "enable-sme2",
+               "bool", /*default*/"false",
+               "Lower exact M16xK128 INT8 tiles to an SME2 ZA/SMOPA dot.">,
     ];
 
     let constructor = "mlir::triton::cpu::createConvertDotToSVE2I8MM()";

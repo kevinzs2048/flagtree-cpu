@@ -14,7 +14,7 @@ from triton._C.libtriton import cpu, ir, llvm, passes, getenv_bool
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton.runtime.build import _build
 import triton.backends.cpu.driver as cpu_driver
-from triton.backends.cpu.target_info import get_sve_vector_bits, supplement_aarch64_features
+from triton.backends.cpu.target_info import get_darwin_sme_max_bits, get_sve_vector_bits, supplement_aarch64_features
 
 
 def min_dot_size(target: GPUTarget):
@@ -92,6 +92,33 @@ def _verify_single_scalar_result(mod, kind):
         raise RuntimeError("Scalar C return output permits only direct, matching scalar stores")
 
 
+def _validate_darwin_streaming_assembly(assembly: str) -> None:
+    """Reject LLVM prologue/epilogue SVE leakage on streaming-only Apple CPUs.
+
+    Some generic vector fallbacks materialize a Z-register zero before the
+    locally-streaming body's SMSTART. Apple has no non-streaming SVE, so this
+    must fail at compilation, rather than SIGILL when launching the kernel.
+    This conservative check covers explicit Z/P operands; it is not a general
+    control-flow verifier of arbitrary hand-written assembly.
+    """
+    streaming = False
+    for line in assembly.splitlines():
+        instruction = line.split(";", 1)[0].strip()
+        if not instruction or instruction.startswith(".") or instruction.endswith(":"):
+            continue
+        pieces = instruction.split(None, 1)
+        op = pieces[0]
+        operands = pieces[1].strip() if len(pieces) > 1 else ""
+        if op == "smstart" and operands in ("", "sm"):
+            streaming = True
+        elif op == "smstop" and operands in ("", "sm"):
+            streaming = False
+        elif not streaming and re.search(r"\b(?:z(?:[0-9]|[12][0-9]|3[01])|p(?:[0-9]|1[0-5]))\b", operands):
+            raise RuntimeError(
+                "Unsafe non-streaming SVE instruction in Apple SME2 kernel: " + instruction
+            )
+
+
 @dataclass(frozen=True)
 class CPUOptions:
     # GPU-specific options are used in several places.
@@ -135,6 +162,12 @@ class CPUOptions:
     # Keep microarchitecture policy out of automatic ISA selection: Linux can
     # report the same LLVM CPU name for heterogeneous A720/A520 affinities.
     a720_bf16_store_workaround: bool = False
+    # Compile this one kernel with the AArch64 streaming ABI and fresh ZA
+    # state.  SME2 is never inherited implicitly from the host target.
+    enable_sme2: bool = False
+    # Experimental specialization for validated packed kernels. LLVM can
+    # miscompile/abort on generic fixed-vector fallback with a fixed SVL.
+    sme_vector_bits: int = 0
 
     def __post_init__(self):
         if self.extern_libs:
@@ -146,6 +179,8 @@ class CPUOptions:
             raise ValueError("Unsupported single-program C return type")
         if self.single_program_return_type and not self.enable_single_program_entry:
             raise ValueError("A scalar C return requires enable_single_program_entry")
+        if self.sme_vector_bits not in (0, 512) or (self.sme_vector_bits and not self.enable_sme2):
+            raise ValueError("sme_vector_bits=512 requires enable_sme2=True")
 
     def hash(self):
         hash_dict = dict(self.__dict__)
@@ -210,6 +245,8 @@ class CPUBackend(BaseBackend):
         self.cpu_name = llvm.get_cpu_name()
         self.cpu_features = supplement_aarch64_features(llvm.get_cpu_features())
         self.sve_vector_bits = get_sve_vector_bits() if "sve" in self.cpu_features else 0
+        self.sme_max_bits = (get_darwin_sme_max_bits()
+                             if platform.system() == "Darwin" and "sme2" in self.cpu_features else 0)
         if 'amx-tile' in self.cpu_features:
             if not cpu.enable_amx():
                 import warnings
@@ -236,7 +273,23 @@ class CPUBackend(BaseBackend):
                 and (getenv_bool("TRITON_CPU_FIXED_I8MM", False) or not self.supports_sve2_i8mm())
                 and not getenv_bool("TRITON_CPU_DISABLE_SVE2_I8MM", False))
 
-    def arm_assembler_flags(self) -> list[str]:
+    def supports_sme2(self) -> bool:
+        # Packed tiles assume 64-byte streaming vectors. Do not infer the
+        # streaming vector length from ordinary SVE or the SME2 flag alone.
+        return (platform.system() == "Darwin" and self.cpu_arch in ("aarch64", "arm64", "armv8")
+                and "sme2" in self.cpu_features and self.sme_max_bits == 512)
+
+    def use_sme2(self, options: Optional[CPUOptions]) -> bool:
+        return bool(options and options.enable_sme2 and self.supports_sme2())
+
+    def arm_assembler_flags(
+        self, options: Optional[CPUOptions] = None
+    ) -> list[str]:
+        if self.use_sme2(options):
+            # Apple implements streaming SME2 without non-streaming SVE.  The
+            # explicit +nosve is load-bearing: it prevents assembler/compiler
+            # helpers from introducing a pre-SMSTART SVE instruction.
+            return ["-march=armv9.2-a+sme2+nosve"]
         features = set(self.cpu_features)
         if self.use_fixed_i8mm():
             features = {feature for feature in features if not feature.startswith("sve")}
@@ -257,7 +310,9 @@ class CPUBackend(BaseBackend):
         }
         return ["-march=armv8.6-a+" + "+".join(sorted(extensions))]
 
-    def llvm_target_features(self) -> str:
+    def llvm_target_features(
+        self, options: Optional[CPUOptions] = None
+    ) -> str:
         if self.cpu_arch not in ("aarch64", "arm64", "armv8"):
             return ""
         fixed_width = self.use_fixed_i8mm()
@@ -267,8 +322,8 @@ class CPUBackend(BaseBackend):
                             or feature.startswith("sme2-"))
             # SME requires an explicitly streaming-aware lowering and ABI.
             # Ordinary Triton CPU kernels must not inherit SME merely because
-            # the JIT host advertises it.  A future SME backend should create
-            # and dispatch a separate kernel variant with the required attrs.
+            # the JIT host advertises it.  The opt-in path below creates a
+            # separate kernel variant with the required attributes.
             if is_streaming:
                 continue
             # Forcing the fixed path on an SVE machine must model a genuinely
@@ -278,7 +333,38 @@ class CPUBackend(BaseBackend):
             disable = fixed_width and (feature == "sve" or feature.startswith("sve-") or feature == "sve2"
                                        or feature.startswith("sve2-"))
             features.append(("-" if disable else "+") + feature)
+        if self.use_sme2(options):
+            # SME uses the scalable register file only while streaming.  On
+            # Darwin, advertise that capability without claiming that normal
+            # non-streaming SVE/SVE2 instructions are legal.
+            features = [
+                feature for feature in features
+                if feature not in ("+sve", "+sve2", "-sve", "-sve2")
+            ]
+            features.extend(("+sme", "+sme2", "-sve", "-sve2"))
         return ",".join(features)
+
+    def configure_sme2_kernel(self, llvm_mod, options: CPUOptions) -> None:
+        """Attach the streaming ABI only to an explicitly opted-in kernel."""
+        if not options.enable_sme2:
+            return
+        kernels = [
+            fn for fn in llvm_mod.get_functions()
+            if not fn.is_declaration() and fn.is_external_linkage()
+        ]
+        if len(kernels) != 1:
+            raise RuntimeError(
+                "SME2 Triton CPU compilation requires exactly one kernel"
+            )
+        kernel = kernels[0]
+        kernel.add_fn_attr("aarch64_pstate_sm_body", "true")
+        kernel.add_fn_attr("aarch64_new_za", "true")
+        # This opted-in lowering already requires a 512-bit streaming vector
+        # length. Without the matching LLVM contract, fixed vectors are split
+        # for the minimum 128-bit SVL and cause excessive register pressure.
+        if options.sme_vector_bits:
+            kernel.set_vscale_range(4, 4)
+        kernel.add_fn_target_feature(self.llvm_target_features(options))
 
     def parse_options(self, opts) -> Any:
         args = {k: opts[k] for k in CPUOptions.__dataclass_fields__.keys() if k in opts}
@@ -293,7 +379,12 @@ class CPUBackend(BaseBackend):
             requested = getenv_bool("TRITON_CPU_A720_BF16_STORE_WORKAROUND", False)
             args["a720_bf16_store_workaround"] = (requested and self.cpu_arch in ("aarch64", "arm64", "armv8")
                                                   and self.cpu_name.lower() == "cortex-a720")
-        return CPUOptions(**args)
+        options = CPUOptions(**args)
+        if options.enable_sme2 and not self.supports_sme2():
+            raise RuntimeError("enable_sme2=True requires Apple Arm SME2 with 512-bit streaming vectors")
+        if options.enable_sme2 and options.enable_single_program_entry:
+            raise ValueError("SME2 streaming kernels do not support a second C entry")
+        return options
 
     def pack_metadata(self, metadata):
         return metadata
@@ -390,13 +481,17 @@ class CPUBackend(BaseBackend):
             cpu.passes.ttcpuir.add_convert_dot_to_amx(pm, amx_int8, amx_fp16, amx_bf16)
         if 'avx512f' in self.cpu_features:
             cpu.passes.ttcpuir.add_convert_dot_to_fma(pm)
-        if self.use_sve2_i8mm():
-            cpu.passes.ttcpuir.add_convert_dot_to_sve2_i8mm(pm, False)
+        if opt.enable_sme2:
+            # SME2 is an explicitly selected streaming target.  Run its exact
+            # ZA/SMOPA recognizer before the ordinary fixed-width Arm pass.
+            cpu.passes.ttcpuir.add_convert_dot_to_sve2_i8mm(pm, True, True)
+        elif self.use_sve2_i8mm():
+            cpu.passes.ttcpuir.add_convert_dot_to_sve2_i8mm(pm, False, False)
         elif self.use_fixed_i8mm():
             # Fixed-width Arm targets use the M1 and packed Q4/Q8 NEON
             # SDOT/SMMLA recognizers.  Generic M>=8 candidates remain off
             # because their lowering requires SVE vectors.
-            cpu.passes.ttcpuir.add_convert_dot_to_sve2_i8mm(pm, True)
+            cpu.passes.ttcpuir.add_convert_dot_to_sve2_i8mm(pm, True, False)
         cpu.passes.ttcpuir.add_convert_dot_generic(pm)
         promote_bf16_to_fp32 = self.cpu_arch == "x86_64" and "avx512bf16" not in self.cpu_features
         # We don't have any lowering for mixed precision matmuls, so always use casts for now
@@ -493,6 +588,7 @@ class CPUBackend(BaseBackend):
         if llvm_mod is None:
             raise RuntimeError("Failed to convert to LLVM IR")
         llvm.set_host_target(llvm_mod)
+        self.configure_sme2_kernel(llvm_mod, options)
         if options.extern_libs:
             # CPU kernels are shared libraries, never PIE executables. Prevent
             # linked C/C++ bitcode from importing an executable TLS model.
@@ -510,8 +606,13 @@ class CPUBackend(BaseBackend):
         return ret
 
     def make_asm(self, src, metadata, options):
-        return llvm.translate_to_host_asm(src, options.enable_fp_fusion, options.enable_fast_math,
-                                          self.llvm_target_features())
+        assembly = llvm.translate_to_host_asm(
+            src, options.enable_fp_fusion, options.enable_fast_math,
+            self.llvm_target_features(options)
+        )
+        if self.use_sme2(options):
+            _validate_darwin_streaming_assembly(assembly)
+        return assembly
 
     def make_so(self, src, metadata, options):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -529,7 +630,7 @@ class CPUBackend(BaseBackend):
             # when Linux reports the feature.  LLVM has already emitted the
             # assembly, so this flag only teaches the system assembler which
             # instructions are valid for the detected target.
-            ccflags = self.arm_assembler_flags()
+            ccflags = self.arm_assembler_flags(options)
             so = _build("kernel", asm_path, tmpdir, lib_dirs, cpu_driver.include_dirs, libs, ccflags)
             with open(so, "rb") as f:
                 return f.read()
@@ -546,6 +647,6 @@ class CPUBackend(BaseBackend):
     @functools.lru_cache()
     def hash(self):
         features = ",".join(sorted(self.cpu_features))
-        return (f"{self.cpu_arch}-{self.cpu_name}-{features}-sve{self.sve_vector_bits}"
+        return (f"{self.cpu_arch}-{self.cpu_name}-{features}-sve{self.sve_vector_bits}-sme{self.sme_max_bits}"
                 f"-sve2-i8mm-{int(self.use_sve2_i8mm())}"
                 f"-fixed-i8mm-{int(self.use_fixed_i8mm())}")

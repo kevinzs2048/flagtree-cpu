@@ -599,6 +599,13 @@ void init_triton_llvm(py::module &&m) {
       .def("set_calling_conv", &llvm::Function::setCallingConv)
       .def("add_fn_attr", [](llvm::Function *fn, std::string &name,
                              std::string &val) { fn->addFnAttr(name, val); })
+      .def("set_vscale_range", [](llvm::Function *fn, unsigned min,
+                                  unsigned max) {
+        if (min == 0 || max < min)
+          throw std::invalid_argument("Expected 0 < min <= max vscale");
+        fn->addFnAttr(llvm::Attribute::getWithVScaleRangeArgs(
+            fn->getContext(), min, max));
+      })
       .def("remove_fn_attr", [](llvm::Function *fn,
                                 std::string &name) { fn->removeFnAttr(name); })
       .def("add_fn_asan_attr",
