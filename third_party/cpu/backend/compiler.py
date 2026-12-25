@@ -425,7 +425,8 @@ class CPUBackend(BaseBackend):
         # to lowering and require this check before creating a scalar slot.
         if opt.single_program_return_type:
             _verify_single_scalar_result(mod, opt.single_program_return_type)
-            metadata["_verified_scalar_return"] = opt.single_program_return_type
+            # Passes mutate this object in place. IR overrides replace it.
+            metadata["_verified_scalar_module"] = mod
         # TTIR -> TTCIR
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
@@ -513,6 +514,8 @@ class CPUBackend(BaseBackend):
         return mod
 
     def make_llir(self, src, metadata, options):
+        if options.single_program_return_type and metadata.pop("_verified_scalar_module", None) is not src:
+            raise RuntimeError("Scalar C return requires verified TTIR input")
         # warp-specialization mutates num_warps
         num_warp_groups = src.get_int_attr("triton_gpu.num-warp-groups-per-cta")
         if num_warp_groups is not None:
@@ -572,8 +575,6 @@ class CPUBackend(BaseBackend):
         assert len(kernel_names) == 1, f"expected exactly 1 kernel in a module, got {kernel_names}"
 
         if options.enable_single_program_entry:
-            if options.single_program_return_type != metadata.pop("_verified_scalar_return", None):
-                raise RuntimeError("Scalar C return requires verified TTIR input")
             metadata["single_program_name"] = cpu.add_single_program_entry(
                 mod, kernel_names[0], options.single_program_return_type or "void"
             )

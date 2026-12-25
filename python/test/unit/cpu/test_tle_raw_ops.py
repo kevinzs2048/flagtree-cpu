@@ -357,6 +357,7 @@ def test_causal_conv1d_update():
     expected_state = torch.cat([state_in[:, :, 1:], hidden.unsqueeze(2)], dim=2)
     assert torch.equal(state, expected_state)
 
+
 def test_tle_isa_guard(monkeypatch):
     monkeypatch.setattr(tle_ops, "_host_features", lambda: {"dotprod"})
     with pytest.raises(RuntimeError, match="ISA"):
@@ -371,6 +372,12 @@ def test_sdot_rejects_incomplete_tiles(k, n):
     with pytest.raises(CompilationError) as exc:
         _k_pack_weights.warmup(torch.int8, torch.int8, k, n, grid=(1,))
     assert "divisible by 4" in str(exc.value.__cause__)
+
+
+def test_sdot_accumulation_limit():
+    tle_ops._check_packed_shape(131068, 4)
+    with pytest.raises(ValueError, match="int32"):
+        tle_ops._check_packed_shape(131072, 4)
 
 
 @requires_sdot_runtime

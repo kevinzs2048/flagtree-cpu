@@ -104,10 +104,13 @@ def _check_isa(symbol):
         raise RuntimeError(f"unsupported Arm ISA for {symbol}")
 
 
-def _check_packed_shape(k, n):
+def _check_packed_shape(k, n, *, reduction=True):
     k, n = core._unwrap_if_constexpr(k), core._unwrap_if_constexpr(n)
     if k <= 0 or n <= 0 or k % 4 or n % 4:
         raise ValueError("packed SDOT requires positive K and N divisible by 4")
+    # A signed byte pair can contribute (-128) * (-128) to an int32 sum.
+    if reduction and k > (2**31 - 1) // (128 * 128):
+        raise ValueError("packed SDOT K exceeds safe int32 accumulation range")
 
 
 def _raw_void(symbol, arg_handles, _semantic):
@@ -119,7 +122,7 @@ def _raw_void(symbol, arg_handles, _semantic):
 @core.builtin
 def sdot_pack_weights(b_ptr, b_packed_ptr, K, N, _semantic=None):
     """TLE-CPU: pack INT8 weights [K,N] -> SDOT format [K//4,N//4,4,4]."""
-    _check_packed_shape(K, N)
+    _check_packed_shape(K, N, reduction=False)
     _raw_void("sdot_pack_weights",
               [_u64_ptr(b_ptr, _semantic), _u64_ptr(b_packed_ptr, _semantic),
                _i64(K, _semantic), _i64(N, _semantic)], _semantic)
