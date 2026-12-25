@@ -90,7 +90,7 @@ static void sdot_gemv_range(const int8_t *A, const int8_t *B_packed,
     }
   }
   for (int64_t i = 0; i < nb_count; i++)
-    vst1q_s32(C + (nb_start + i) * 4, acc[i]);
+    vst1q_s32(C + i * 4, acc[i]);
 }
 
 EXPORT void sdot_gemv_m1_prepacked(const int8_t *A,
@@ -109,7 +109,7 @@ EXPORT void sdot_gemv_m1_prepacked(const int8_t *A,
     if (start + count > N4) count = N4 - start;
     if (start >= N4) count = 0;
     if (count > 0)
-      sdot_gemv_range(A, B_packed, C, K4, N4, start, count);
+      sdot_gemv_range(A, B_packed, C + start * 4, K4, N4, start, count);
   }
 }
 
@@ -170,10 +170,10 @@ static float quantize_activation_bf16(const uint16_t *x_bf16, int8_t *x_int8,
 
 static void dequant_range_bf16(const int32_t *out_int32, float x_scale,
                                 const float *w_scale, uint16_t *out_bf16,
-                                int64_t start, int64_t count) {
+                                int64_t count) {
   float32x4_t xs = vdupq_n_f32(x_scale);
-  int64_t n = start;
-  int64_t end = start + count;
+  int64_t n = 0;
+  int64_t end = count;
   for (; n + 4 <= end; n += 4) {
     float32x4_t oi = vcvtq_f32_s32(vld1q_s32(out_int32 + n));
     float32x4_t ws = vld1q_f32(w_scale + n);
@@ -196,7 +196,11 @@ EXPORT void sdot_gemv_m1_fused_bf16(const uint16_t *x_bf16,
                                      uint16_t *out_bf16,
                                      int64_t K, int64_t N, int64_t N4) {
   // Step 1: Quantize BF16 activation → INT8 (single-threaded, K is small ~2-6K)
-  int8_t x_int8[16384];
+  int8_t local_x[16384];
+  std::vector<int8_t> large_x;
+  if (K > static_cast<int64_t>(sizeof(local_x)))
+    large_x.resize(K);
+  int8_t *x_int8 = large_x.empty() ? local_x : large_x.data();
   float x_scale = quantize_activation_bf16(x_bf16, x_int8, K);
 
   // Step 2+3: SDOT GEMV + Dequantize (fused per-thread to keep data in L1)
@@ -215,11 +219,11 @@ EXPORT void sdot_gemv_m1_fused_bf16(const uint16_t *x_bf16,
     if (count_n4 > 0) {
       // Allocate thread-local int32 buffer on heap for large N (lm_head: N=151936)
       std::vector<int32_t> local_buf(count_n4 * 4);
-      int32_t *local_int32 = local_buf.data() - start_n4 * 4;
+      int32_t *local_int32 = local_buf.data();
       sdot_gemv_range(x_int8, B_packed, local_int32,
                        K4, N4, start_n4, count_n4);
-      dequant_range_bf16(local_int32, x_scale, w_scale,
-                          out_bf16, start_n4 * 4, count_n4 * 4);
+      dequant_range_bf16(local_int32, x_scale, w_scale + start_n4 * 4,
+                         out_bf16 + start_n4 * 4, count_n4 * 4);
     }
   }
 }
@@ -282,7 +286,7 @@ static void sdot_gemv_w4_range(const int8_t *A_int8, const int8_t *B_w4,
     }
   }
   for (int64_t i = 0; i < nb_count; i++)
-    vst1q_s32(C_int32 + (nb_start + i) * 4, acc[i]);
+    vst1q_s32(C_int32 + i * 4, acc[i]);
 }
 
 EXPORT void sdot_gemv_m1_w4_fused_bf16(const uint16_t *x_bf16,
@@ -290,7 +294,11 @@ EXPORT void sdot_gemv_m1_w4_fused_bf16(const uint16_t *x_bf16,
                                         const float *w_scale,
                                         uint16_t *out_bf16,
                                         int64_t K, int64_t N) {
-  int8_t x_int8[16384];
+  int8_t local_x[16384];
+  std::vector<int8_t> large_x;
+  if (K > static_cast<int64_t>(sizeof(local_x)))
+    large_x.resize(K);
+  int8_t *x_int8 = large_x.empty() ? local_x : large_x.data();
   float x_scale = quantize_activation_bf16(x_bf16, x_int8, K);
 
   int64_t K4 = K / 4;
@@ -307,11 +315,11 @@ EXPORT void sdot_gemv_m1_w4_fused_bf16(const uint16_t *x_bf16,
     if (start_n4 >= N4) count_n4 = 0;
     if (count_n4 > 0) {
       std::vector<int32_t> local_buf(count_n4 * 4);
-      int32_t *local_int32 = local_buf.data() - start_n4 * 4;
+      int32_t *local_int32 = local_buf.data();
       sdot_gemv_w4_range(x_int8, B_w4, local_int32,
                           K4, N4, start_n4, count_n4);
-      dequant_range_bf16(local_int32, x_scale, w_scale,
-                          out_bf16, start_n4 * 4, count_n4 * 4);
+      dequant_range_bf16(local_int32, x_scale, w_scale + start_n4 * 4,
+                         out_bf16 + start_n4 * 4, count_n4 * 4);
     }
   }
 }
@@ -472,7 +480,11 @@ EXPORT void sdot_gemv_m1_q4_0_fused_bf16(const uint16_t *x_bf16,
                                           uint16_t *out_bf16,
                                           int64_t K, int64_t N) {
   // Quantize activation
-  int8_t x_int8[16384];
+  int8_t local_x[16384];
+  std::vector<int8_t> large_x;
+  if (K > static_cast<int64_t>(sizeof(local_x)))
+    large_x.resize(K);
+  int8_t *x_int8 = large_x.empty() ? local_x : large_x.data();
   float x_scale = quantize_activation_bf16(x_bf16, x_int8, K);
 
   int64_t N4 = N / 4;
@@ -522,7 +534,11 @@ EXPORT void sdot_gemv_m1_q4_0_v2_fused_bf16(
     uint16_t       *out_bf16,           // [N] bf16 output
     int64_t K, int64_t N) {
   // Quantize activation once (per-token int8).
-  int8_t x_int8[16384];
+  int8_t local_x[16384];
+  std::vector<int8_t> large_x;
+  if (K > static_cast<int64_t>(sizeof(local_x)))
+    large_x.resize(K);
+  int8_t *x_int8 = large_x.empty() ? local_x : large_x.data();
   float x_scale = quantize_activation_bf16(x_bf16, x_int8, K);
 
   const int64_t K_blocks = K / 32;

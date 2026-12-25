@@ -48,15 +48,24 @@ def _get_rt():
     # Must match runtime_flash_attn_decode.cpp:
     #   void flash_attn_decode_bf16(const uint16_t *Q, *K, *V; uint16_t *Out;
     #       int64_t seq_len, head_dim; float sm_scale;
-    #       int64_t num_heads, num_kv_heads, stride_kn, stride_vn)
-    rt.flash_attn_decode_bf16.argtypes = (
+    #       int64_t num_heads, num_kv_heads, stride_kn, stride_vn, stride_kh, stride_vh)
+    rt.flash_attn_decode_bf16_strided.argtypes = (
         [ctypes.c_void_p] * 4
         + [ctypes.c_int64, ctypes.c_int64, ctypes.c_float]
-        + [ctypes.c_int64] * 4
+        + [ctypes.c_int64] * 6
     )
-    rt.flash_attn_decode_bf16.restype = None
+    rt.flash_attn_decode_bf16_strided.restype = None
     _rt = rt
     return _rt
+
+
+def _validate_decode(seq_len, head_dim, hq, hkv, stride_k, stride_v):
+    if not 0 < head_dim <= 256 or head_dim % 4:
+        raise ValueError("head_dim must be a multiple of 4 in [4, 256]")
+    if hkv <= 0 or hq <= 0 or hq % hkv:
+        raise ValueError("query heads must be a positive multiple of KV heads")
+    if seq_len <= 0 or min(stride_k, stride_v) < 0:
+        raise ValueError("invalid KV length or sequence stride")
 
 
 def flash_attn_decode_bf16(q, k, v, out, seq_len, head_dim, sm_scale,
@@ -75,8 +84,21 @@ def flash_attn_decode_bf16(q, k, v, out, seq_len, head_dim, sm_scale,
         stride_k:   int, k's seq-dim stride in elements
         stride_v:   int, v's seq-dim stride in elements
     """
-    _get_rt().flash_attn_decode_bf16(
+    import torch
+
+    _validate_decode(seq_len, head_dim, n_heads_q, n_heads_kv, stride_k, stride_v)
+    for t in (q, k, v, out):
+        if t.device.type != "cpu" or t.dtype != torch.bfloat16 or t.layout != torch.strided:
+            raise ValueError("decode requires strided CPU BF16 tensors")
+    for t in (q, out):
+        if t.shape != (n_heads_q, head_dim) or not t.is_contiguous():
+            raise ValueError("Q and output must be contiguous [Hq, D]")
+    for t, stride in ((k, stride_k), (v, stride_v)):
+        if (t.ndim != 3 or t.shape[0] != n_heads_kv or t.shape[1] < seq_len
+                or t.shape[2] != head_dim or t.stride(2) != 1 or t.stride(1) != stride):
+            raise ValueError("KV tensor shape or stride mismatch")
+    _get_rt().flash_attn_decode_bf16_strided(
         q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(),
         seq_len, head_dim, sm_scale,
-        n_heads_q, n_heads_kv, stride_k, stride_v,
+        n_heads_q, n_heads_kv, stride_k, stride_v, k.stride(0), v.stride(0),
     )

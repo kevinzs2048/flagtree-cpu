@@ -64,46 +64,39 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime_flash_attn_decode.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime_fused_mlp.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime_transformer_layer.cpp)
-  # The micro-kernels use NEON SDOT (vdotq_s32 -> +dotprod) and INT8 MMLA
-  # (vmmla -> +i8mm); without these the guarded real implementations fall
-  # back to empty stubs. Linux/O6N keeps the arm64-backend armv9-a+sve2 ISA;
-  # macOS arm64 (Apple clang) uses an armv8.6-a fixed-mode equivalent.
-  if(APPLE)
-    set(TLE_CPU_RUNTIME_ARCH "armv8.6-a+dotprod+i8mm")
-  else()
-    set(TLE_CPU_RUNTIME_ARCH "armv9-a+sve2+i8mm+bf16+fp16+dotprod")
-  endif()
+  # Keep the library's common code at the platform baseline. Only these
+  # translation units need optional extensions, checked by TLE before use.
   set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime_sdot.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime_swiglu.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime_flash_attn_decode.cpp
+    PROPERTIES COMPILE_FLAGS "-march=armv8-a+dotprod+i8mm")
+  set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime_fused_mlp.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/runtime_transformer_layer.cpp
-    PROPERTIES COMPILE_FLAGS "-march=${TLE_CPU_RUNTIME_ARCH}")
+    PROPERTIES COMPILE_FLAGS "-march=armv8-a+dotprod")
 endif()
 
 add_library(TritonCPURuntime SHARED ${TRITON_CPU_RUNTIME_SOURCES})
 target_link_libraries(TritonCPURuntime PRIVATE ${TRITON_CPU_RUNTIME_LIBS})
 # OpenMP for SDOT runtime parallelization (kernels call omp_get_thread_num).
-if(APPLE)
-  # Apple clang ships no OpenMP. PyTorch already loads its own libomp; linking a
-  # second copy (e.g. Homebrew) triggers OMP Error #15 (duplicate runtime) and a
-  # segfault. Instead compile against the OpenMP header but leave the omp symbols
-  # undefined, resolving them at load time from torch's libomp via dynamic_lookup.
-  find_path(LIBOMP_INCLUDE_DIR omp.h
-    PATHS /opt/homebrew/opt/libomp/include /usr/local/opt/libomp/include)
-  if(LIBOMP_INCLUDE_DIR)
-    target_include_directories(TritonCPURuntime PRIVATE ${LIBOMP_INCLUDE_DIR})
-    target_compile_options(TritonCPURuntime PRIVATE -Xclang -fopenmp)
-    target_link_options(TritonCPURuntime PRIVATE "-Wl,-undefined,dynamic_lookup")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+  if(APPLE)
+    # Apple clang ships no OpenMP. PyTorch already loads its own libomp; linking a
+    # second copy (e.g. Homebrew) triggers OMP Error #15 (duplicate runtime) and a
+    # segfault. Instead compile against the OpenMP header but leave the omp symbols
+    # undefined, resolving them at load time from torch's libomp via dynamic_lookup.
+    find_path(LIBOMP_INCLUDE_DIR omp.h
+      PATHS /opt/homebrew/opt/libomp/include /usr/local/opt/libomp/include)
+    if(LIBOMP_INCLUDE_DIR)
+      target_include_directories(TritonCPURuntime PRIVATE ${LIBOMP_INCLUDE_DIR})
+      target_compile_options(TritonCPURuntime PRIVATE -Xclang -fopenmp)
+      target_link_options(TritonCPURuntime PRIVATE "-Wl,-undefined,dynamic_lookup")
+    else()
+      # The runtime sources unconditionally #include <omp.h>, so a missing header
+      # is a hard compile failure, not a graceful "OpenMP disabled" fallback.
+      message(FATAL_ERROR "omp.h not found; install libomp (brew install libomp) to build the TLE-CPU runtime")
+    endif()
   else()
-    # The runtime sources unconditionally #include <omp.h>, so a missing header
-    # is a hard compile failure, not a graceful "OpenMP disabled" fallback.
-    message(FATAL_ERROR "omp.h not found; install libomp (brew install libomp) to build the TLE-CPU runtime")
-  endif()
-else()
-  find_package(OpenMP)
-  if(OpenMP_CXX_FOUND)
+    find_package(OpenMP REQUIRED COMPONENTS CXX)
     target_link_libraries(TritonCPURuntime PRIVATE OpenMP::OpenMP_CXX)
   endif()
 endif()

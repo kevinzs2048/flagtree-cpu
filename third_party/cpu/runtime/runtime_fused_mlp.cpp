@@ -57,7 +57,11 @@ EXPORT void fused_mlp_bf16(
   int64_t N4 = N / 4;
 
   /* Step 1: Quantize x_bf16 → x_int8 + x_scale (sequential, ~2us for K=2048) */
-  int8_t x_int8[32768];
+  int8_t local_x[32768];
+  std::vector<int8_t> large_x;
+  if (K > static_cast<int64_t>(sizeof(local_x)))
+    large_x.resize(K);
+  int8_t *x_int8 = large_x.empty() ? local_x : large_x.data();
   float32x4_t vmax = vdupq_n_f32(0.0f);
   for (int64_t k = 0; k + 4 <= K; k += 4) {
     float32x4_t v = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(x_bf16 + k), 16));
@@ -188,7 +192,11 @@ EXPORT void fused_swiglu_q4_0_v2_bf16(
     const int8_t   *up_packed,
     uint16_t       *out_bf16,
     int64_t K, int64_t N) {
-  int8_t x_int8[16384];
+  int8_t local_x[16384];
+  std::vector<int8_t> large_x;
+  if (K > static_cast<int64_t>(sizeof(local_x)))
+    large_x.resize(K);
+  int8_t *x_int8 = large_x.empty() ? local_x : large_x.data();
   float x_scale = quantize_act_bf16_mlp(x_bf16, x_int8, K);
 
   const int64_t K_blocks = K / 32;

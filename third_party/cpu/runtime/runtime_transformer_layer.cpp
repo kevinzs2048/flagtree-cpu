@@ -38,23 +38,41 @@ static inline void f32_to_bf16x4(uint16_t *p, float32x4_t v) {
 
 /* ── RMSNorm (inline, no allocation) ───────────────────── */
 
+static inline float bf16_to_f32_scalar(uint16_t b) {
+  uint32_t v = (uint32_t)b << 16;
+  float f;
+  std::memcpy(&f, &v, sizeof(f));
+  return f;
+}
+
 static void rms_norm_bf16(const uint16_t *x, const uint16_t *weight,
                            uint16_t *out, int64_t D, float eps) {
   /* Compute sum of squares */
   float32x4_t ss = vdupq_n_f32(0.0f);
-  for (int64_t d = 0; d + 4 <= D; d += 4) {
+  int64_t d;
+  for (d = 0; d + 4 <= D; d += 4) {
     float32x4_t v = bf16x4_to_f32(x + d);
     ss = vfmaq_f32(ss, v, v);
   }
   float sum_sq = vaddvq_f32(ss);
+  for (; d < D; ++d) {
+    float v = bf16_to_f32_scalar(x[d]);
+    sum_sq += v * v;
+  }
   float rms = 1.0f / sqrtf(sum_sq / (float)D + eps);
 
   /* Normalize and scale */
   float32x4_t vrms = vdupq_n_f32(rms);
-  for (int64_t d = 0; d + 4 <= D; d += 4) {
+  for (d = 0; d + 4 <= D; d += 4) {
     float32x4_t v = vmulq_f32(bf16x4_to_f32(x + d), vrms);
     float32x4_t w = bf16x4_to_f32(weight + d);
     f32_to_bf16x4(out + d, vmulq_f32(v, w));
+  }
+  for (; d < D; ++d) {
+    float v = bf16_to_f32_scalar(x[d]) * rms * bf16_to_f32_scalar(weight[d]);
+    uint32_t bits;
+    std::memcpy(&bits, &v, sizeof(bits));
+    out[d] = static_cast<uint16_t>(bits >> 16);
   }
 }
 
@@ -369,6 +387,10 @@ EXPORT void fused_transformer_decode_layer(
     int64_t hidden, int64_t head_dim, int64_t n_heads, int64_t n_kv_heads,
     int64_t intermediate, float rms_eps
 ) {
+  if (head_dim <= 0 || head_dim > 256 || head_dim % 8 ||
+      n_kv_heads <= 0 || n_heads <= 0 || n_heads % n_kv_heads ||
+      cache_pos < 0 || cache_pos >= max_seq_len)
+    return;
   int64_t seq_len = cache_pos + 1;
 
   /* Scratch buffers — heap allocated for large models (4B+: intermediate=9728) */
@@ -683,6 +705,8 @@ static void gated_delta_decode_fp32(
     int64_t B, int64_t H,
     int64_t k_dim, int64_t v_dim,
     int use_l2norm) {
+  if (k_dim <= 0 || k_dim > 256 || v_dim <= 0 || v_dim > 256)
+    return;
   const float scale = 1.0f / sqrtf((float)k_dim);
   const float l2_eps = 1e-6f;
 
@@ -817,13 +841,6 @@ EXPORT void standalone_gated_delta_decode_fp32(
 
 static inline float silu_f32(float x) {
   return x / (1.0f + expf(-x));
-}
-
-static inline float bf16_to_f32_scalar(uint16_t b) {
-  uint32_t v = (uint32_t)b << 16;
-  float f;
-  std::memcpy(&f, &v, sizeof(f));
-  return f;
 }
 
 static inline uint16_t f32_to_bf16_scalar(float f) {

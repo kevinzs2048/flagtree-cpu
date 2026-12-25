@@ -46,7 +46,7 @@ static inline float32x4_t bf16x4_to_fp32(const uint16_t *p) {
  *
  * Strides are passed explicitly for K and V (may not be contiguous in cache).
  */
-EXPORT void flash_attn_decode_bf16(
+EXPORT void flash_attn_decode_bf16_strided(
     const uint16_t *Q,    /* [num_heads, head_dim] */
     const uint16_t *K,    /* [num_kv_heads, seq_len, head_dim] */
     const uint16_t *V,    /* [num_kv_heads, seq_len, head_dim] */
@@ -57,8 +57,12 @@ EXPORT void flash_attn_decode_bf16(
     int64_t num_heads,
     int64_t num_kv_heads,
     int64_t stride_kn,    /* K stride along seq_len dimension (in bf16 elements) */
-    int64_t stride_vn     /* V stride along seq_len dimension */
+    int64_t stride_vn,    /* V stride along seq_len dimension */
+    int64_t stride_kh, int64_t stride_vh
 ) {
+  if (head_dim <= 0 || head_dim > 256 || head_dim % 4 || seq_len <= 0 ||
+      num_heads <= 0 || num_kv_heads <= 0 || num_heads % num_kv_heads)
+    return;
   int64_t gqa_ratio = num_heads / num_kv_heads;
 
   #pragma omp parallel for schedule(static)
@@ -66,8 +70,8 @@ EXPORT void flash_attn_decode_bf16(
     int64_t kv_h = h / gqa_ratio;
 
     const uint16_t *q_row = Q + h * head_dim;
-    const uint16_t *k_base = K + kv_h * seq_len * stride_kn;
-    const uint16_t *v_base = V + kv_h * seq_len * stride_vn;
+    const uint16_t *k_base = K + kv_h * stride_kh;
+    const uint16_t *v_base = V + kv_h * stride_vh;
     uint16_t *out_row = Out + h * head_dim;
 
     /* Convert Q to FP32 once */
@@ -127,6 +131,16 @@ EXPORT void flash_attn_decode_bf16(
       vst1_u16(out_row + d, bf);
     }
   }
+}
+
+// Retain the original ABI for existing kernels with densely packed heads.
+EXPORT void flash_attn_decode_bf16(
+    const uint16_t *q, const uint16_t *k, const uint16_t *v, uint16_t *out,
+    int64_t seq_len, int64_t head_dim, float scale, int64_t heads,
+    int64_t kv_heads, int64_t stride_kn, int64_t stride_vn) {
+  flash_attn_decode_bf16_strided(q, k, v, out, seq_len, head_dim, scale, heads,
+                                 kv_heads, stride_kn, stride_vn,
+                                 seq_len * stride_kn, seq_len * stride_vn);
 }
 
 #else

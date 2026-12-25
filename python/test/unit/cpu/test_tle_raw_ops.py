@@ -22,10 +22,15 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 from triton.language.extra.cpu import runtime, tle_ops
+from triton.compiler.errors import CompilationError
 
 IS_ARM64 = platform.machine() in ("aarch64", "arm64")
 
 pytestmark = pytest.mark.skipif(not IS_ARM64, reason="TLE micro-kernels are ARM64-only")
+requires_dotprod = pytest.mark.skipif("dotprod" not in tle_ops._host_features(), reason="requires Arm DotProd")
+requires_sdot_runtime = pytest.mark.skipif(
+    not {"dotprod", "i8mm"} <= tle_ops._host_features(), reason="requires the Arm SDOT/I8MM runtime")
+
 
 
 # ---------------------------------------------------------------------------
@@ -77,10 +82,11 @@ def _k_rms_norm_gated(x_ptr, gate_ptr, w_ptr, out_ptr,
 def _k_flash_attn_decode(q_ptr, k_ptr, v_ptr, out_ptr,
                          T: tl.constexpr, D: tl.constexpr,
                          Hq: tl.constexpr, Hkv: tl.constexpr,
-                         stride_kn: tl.constexpr, stride_vn: tl.constexpr):
+                         stride_kn: tl.constexpr, stride_vn: tl.constexpr,
+                         stride_kh: tl.constexpr = None, stride_vh: tl.constexpr = None):
     tle_ops.flash_attn_decode(q_ptr, k_ptr, v_ptr, out_ptr, T, D,
                               1.0 / math.sqrt(D), Hq, Hkv,
-                              stride_kn, stride_vn)
+                              stride_kn, stride_vn, stride_kh, stride_vh)
 
 
 @triton.jit
@@ -179,6 +185,7 @@ def test_tle_ops_exports():
         assert e in names, f"tle_ops is missing {e}"
 
 
+@requires_sdot_runtime
 def test_sdot_pack_weights():
     K, N = 64, 48
     b = torch.randint(-127, 128, (K, N), dtype=torch.int8)
@@ -187,6 +194,7 @@ def test_sdot_pack_weights():
     assert torch.equal(packed, _pack_ref(b))
 
 
+@requires_sdot_runtime
 def test_sdot_gemv_exact():
     K, N = 256, 128
     a = torch.randint(-127, 128, (K,), dtype=torch.int8)
@@ -198,6 +206,7 @@ def test_sdot_gemv_exact():
     assert torch.equal(c, ref)
 
 
+@requires_sdot_runtime
 def test_sdot_gemv_fused_bf16():
     K, N = 128, 64
     x = torch.randn(K, dtype=torch.bfloat16)
@@ -214,6 +223,7 @@ def test_sdot_gemv_fused_bf16():
     assert torch.allclose(out.float(), ref, **BF16_TOL)
 
 
+@requires_dotprod
 def test_fused_mlp():
     K, N = 128, 64
     x = torch.randn(K, dtype=torch.bfloat16)
@@ -245,8 +255,9 @@ def test_swiglu():
     assert torch.allclose(out.float(), ref, **BF16_TOL)
 
 
-def test_rms_norm():
-    D = 128
+@requires_dotprod
+@pytest.mark.parametrize("D", [5, 128])
+def test_rms_norm(D):
     x = torch.randn(D, dtype=torch.bfloat16)
     w = torch.randn(D, dtype=torch.bfloat16)
     out = torch.zeros(D, dtype=torch.bfloat16)
@@ -257,6 +268,7 @@ def test_rms_norm():
     assert torch.allclose(out.float(), ref, **BF16_TOL)
 
 
+@requires_dotprod
 def test_rms_norm_gated():
     M, D = 8, 128
     x = torch.randn(M, D, dtype=torch.bfloat16)
@@ -302,6 +314,7 @@ def test_flash_attn_decode_runtime():
 
 
 @pytest.mark.parametrize("use_l2norm", [0, 1])
+@requires_dotprod
 def test_gated_delta_decode(use_l2norm):
     B, H, k_dim, v_dim = 2, 4, 16, 16
     q = torch.randn(B, H, k_dim)
@@ -321,6 +334,7 @@ def test_gated_delta_decode(use_l2norm):
     assert torch.allclose(state, state_ref, rtol=1e-3, atol=1e-4)
 
 
+@requires_dotprod
 def test_causal_conv1d_update():
     B, C = 4, 64
     hidden = torch.randn(B, C, dtype=torch.bfloat16)
@@ -342,3 +356,69 @@ def test_causal_conv1d_update():
     # State rolls forward by one: [s1, s2, s3, h].
     expected_state = torch.cat([state_in[:, :, 1:], hidden.unsqueeze(2)], dim=2)
     assert torch.equal(state, expected_state)
+
+def test_tle_isa_guard(monkeypatch):
+    monkeypatch.setattr(tle_ops, "_host_features", lambda: {"dotprod"})
+    with pytest.raises(RuntimeError, match="ISA"):
+        tle_ops._check_isa("sdot_gemv_m1_prepacked")
+    monkeypatch.setattr(tle_ops, "_host_features", lambda: set())
+    with pytest.raises(RuntimeError, match="ISA"):
+        tle_ops._check_isa("fused_mlp_bf16")
+
+
+@pytest.mark.parametrize("k,n", [(5, 8), (8, 5)])
+def test_sdot_rejects_incomplete_tiles(k, n):
+    with pytest.raises(CompilationError) as exc:
+        _k_pack_weights.warmup(torch.int8, torch.int8, k, n, grid=(1,))
+    assert "divisible by 4" in str(exc.value.__cause__)
+
+
+@requires_sdot_runtime
+def test_large_activation_scratch():
+    k, n = 36864, 16
+    x = torch.ones(k, dtype=torch.bfloat16)
+    packed = torch.ones(k * n, dtype=torch.int8)
+    scale = torch.full((n,), 1.0 / k)
+    out = torch.empty(n, dtype=torch.bfloat16)
+    _k_sdot_gemv_fused[(1,)](x, packed, scale, out, k, n)
+    torch.testing.assert_close(out.float(), torch.ones(n), **BF16_TOL)
+    _k_fused_mlp[(1,)](x, packed, packed, scale, scale, out, k, n)
+    torch.testing.assert_close(out.float(), F.silu(torch.ones(n)), **BF16_TOL)
+
+
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_flash_decode_sliced_cache(broadcast):
+    q = torch.zeros(4, 16, dtype=torch.bfloat16)
+    k = torch.zeros(2, 7, 16, dtype=q.dtype)[:, :4]
+    v = torch.full((2, 8, 16), 9., dtype=q.dtype)[:, :4]
+    v[0].fill_(1.)
+    v[1].fill_(2.)
+    if broadcast:
+        k = k[:, :1].expand_as(k)
+        v = v[:, :1].expand_as(v)
+    sk, sv = k.stride(1), v.stride(1)
+    expected = v[:, 0].repeat_interleave(2, dim=0)
+    out = torch.zeros_like(q)
+    runtime.flash_attn_decode_bf16(q, k, v, out, 4, 16, 0.25, 4, 2, sk, sv)
+    assert torch.equal(out, expected)
+    out.zero_()
+    _k_flash_attn_decode[(1,)](q, k, v, out, 4, 16, 4, 2, sk, sv, k.stride(0), v.stride(0))
+    assert torch.equal(out, expected)
+    with pytest.raises(ValueError, match="stride"):
+        runtime.flash_attn_decode_bf16(q, k, v, out, 4, 16, 0.25, 4, 2, 32, 16)
+
+
+@pytest.mark.parametrize("d,hq,hkv", [(512, 4, 2), (129, 4, 2), (64, 5, 2), (64, 4, 0)])
+def test_flash_decode_rejects_invalid_shapes(d, hq, hkv):
+    with pytest.raises(ValueError, match="head"):
+        runtime.flash_attn_decode_bf16(None, None, None, None, 4, d, 0.25, hq, hkv, d, d)
+    with pytest.raises(CompilationError) as exc:
+        _k_flash_attn_decode.warmup(*([torch.bfloat16] * 4), 4, d, hq, hkv, d, d, grid=(1,))
+    assert "head" in str(exc.value.__cause__)
+
+
+@pytest.mark.parametrize("k,v", [(512, 128), (128, 512)])
+def test_delta_rejects_oversized_scratch(k, v):
+    with pytest.raises(CompilationError) as exc:
+        _k_gated_delta.warmup(*([torch.float32] * 7), 1, 1, k, v, 1, grid=(1,))
+    assert "k_dim" in str(exc.value.__cause__)

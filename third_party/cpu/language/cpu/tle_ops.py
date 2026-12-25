@@ -6,7 +6,12 @@ This scalar C ABI entry extends this CPU backend's native-call support.
 It does not implement GPU TLE source-region APIs. The caller loads the native
 operator library before the compiled kernel is loaded.
 """
+from functools import lru_cache
+import platform
+
 from triton._C.libtriton import cpu
+from triton.backends.cpu.target_info import supplement_aarch64_features
+from .runtime import _validate_decode
 from triton.language import core
 
 if not hasattr(cpu, "create_raw_call"):
@@ -83,7 +88,30 @@ def _f32(x, _semantic):
     return _semantic.cast(t, tl.float32).handle
 
 
+@lru_cache(maxsize=1)
+def _host_features():
+    return supplement_aarch64_features(())
+
+
+def _check_isa(symbol):
+    if platform.machine() not in ("arm64", "aarch64"):
+        raise RuntimeError("named CPU TLE kernels require Arm64")
+    # Match per-file compiler options in third_party/cpu/CMakeLists.txt.
+    if symbol in ("swiglu_bf16", "flash_attn_decode_bf16_strided"):
+        return
+    features = _host_features()
+    if "dotprod" not in features or (symbol.startswith("sdot_") and "i8mm" not in features):
+        raise RuntimeError(f"unsupported Arm ISA for {symbol}")
+
+
+def _check_packed_shape(k, n):
+    k, n = core._unwrap_if_constexpr(k), core._unwrap_if_constexpr(n)
+    if k <= 0 or n <= 0 or k % 4 or n % 4:
+        raise ValueError("packed SDOT requires positive K and N divisible by 4")
+
+
 def _raw_void(symbol, arg_handles, _semantic):
+    _check_isa(symbol)
     # result=None -> void; same mechanism as raw_call(result_dtype=None).
     cpu.create_raw_call(_semantic.builder, symbol, arg_handles, None)
 
@@ -91,6 +119,7 @@ def _raw_void(symbol, arg_handles, _semantic):
 @core.builtin
 def sdot_pack_weights(b_ptr, b_packed_ptr, K, N, _semantic=None):
     """TLE-CPU: pack INT8 weights [K,N] -> SDOT format [K//4,N//4,4,4]."""
+    _check_packed_shape(K, N)
     _raw_void("sdot_pack_weights",
               [_u64_ptr(b_ptr, _semantic), _u64_ptr(b_packed_ptr, _semantic),
                _i64(K, _semantic), _i64(N, _semantic)], _semantic)
@@ -99,6 +128,7 @@ def sdot_pack_weights(b_ptr, b_packed_ptr, K, N, _semantic=None):
 @core.builtin
 def sdot_gemv(a_ptr, b_packed_ptr, c_ptr, K, N, _semantic=None):
     """TLE-CPU: M=1 INT8 GEMV, NEON SDOT, pre-packed weights."""
+    _check_packed_shape(K, N)
     Nv = int(core._unwrap_if_constexpr(N))
     _raw_void("sdot_gemv_m1_prepacked",
               [_u64_ptr(a_ptr, _semantic), _u64_ptr(b_packed_ptr, _semantic),
@@ -109,6 +139,7 @@ def sdot_gemv(a_ptr, b_packed_ptr, c_ptr, K, N, _semantic=None):
 @core.builtin
 def sdot_gemv_fused_bf16(x_ptr, b_packed_ptr, w_scale_ptr, out_ptr, K, N, _semantic=None):
     """TLE-CPU: fused BF16->INT8 quant + SDOT GEMV + dequant->BF16."""
+    _check_packed_shape(K, N)
     Nv = int(core._unwrap_if_constexpr(N))
     _raw_void("sdot_gemv_m1_fused_bf16",
               [_u64_ptr(x_ptr, _semantic), _u64_ptr(b_packed_ptr, _semantic),
@@ -120,6 +151,7 @@ def sdot_gemv_fused_bf16(x_ptr, b_packed_ptr, w_scale_ptr, out_ptr, K, N, _seman
 def fused_mlp(x_ptr, gate_packed_ptr, up_packed_ptr, gate_scale_ptr, up_scale_ptr,
               out_ptr, K, N, _semantic=None):
     """TLE-CPU: fused SwiGLU MLP over pre-packed INT8 gate/up weights."""
+    _check_packed_shape(K, N)
     _raw_void("fused_mlp_bf16",
               [_u64_ptr(x_ptr, _semantic), _u64_ptr(gate_packed_ptr, _semantic),
                _u64_ptr(up_packed_ptr, _semantic), _u64_ptr(gate_scale_ptr, _semantic),
@@ -155,20 +187,31 @@ def rms_norm_gated(x_ptr, gate_ptr, weight_ptr, out_ptr, M, D, eps, _semantic=No
 
 @core.builtin
 def flash_attn_decode(q_ptr, k_ptr, v_ptr, out_ptr, seq_len, head_dim, sm_scale,
-                      num_heads, num_kv_heads, stride_kn, stride_vn, _semantic=None):
-    """TLE-CPU: single-token flash attention decode over BF16 Q/K/V."""
-    _raw_void("flash_attn_decode_bf16",
+                      num_heads, num_kv_heads, stride_kn, stride_vn, stride_kh=None,
+                      stride_vh=None, _semantic=None):
+    """Decode BF16 Q/K/V. Pass both head strides for a sliced or padded KV cache."""
+    t, d, hq, hkv, sk, sv = map(core._unwrap_if_constexpr,
+                                (seq_len, head_dim, num_heads, num_kv_heads, stride_kn, stride_vn))
+    _validate_decode(t, d, hq, hkv, sk, sv)
+    kh, vh = map(core._unwrap_if_constexpr, (stride_kh, stride_vh))
+    if (kh is None) != (vh is None) or (kh is not None and min(kh, vh) < 0):
+        raise ValueError("provide both non-negative KV head strides")
+    if kh is None:
+        kh, vh = t * sk, t * sv
+    _raw_void("flash_attn_decode_bf16_strided",
               [_u64_ptr(q_ptr, _semantic), _u64_ptr(k_ptr, _semantic),
                _u64_ptr(v_ptr, _semantic), _u64_ptr(out_ptr, _semantic),
-               _i64(seq_len, _semantic), _i64(head_dim, _semantic), _f32(sm_scale, _semantic),
-               _i64(num_heads, _semantic), _i64(num_kv_heads, _semantic),
-               _i64(stride_kn, _semantic), _i64(stride_vn, _semantic)], _semantic)
+               _i64(t, _semantic), _i64(d, _semantic), _f32(sm_scale, _semantic),
+               _i64(hq, _semantic), _i64(hkv, _semantic), _i64(sk, _semantic),
+               _i64(sv, _semantic), _i64(kh, _semantic), _i64(vh, _semantic)], _semantic)
 
 
 @core.builtin
 def gated_delta_decode(q_ptr, k_ptr, v_ptr, g_ptr, beta_ptr, state_ptr, out_ptr,
                        B, H, k_dim, v_dim, use_l2norm, _semantic=None):
     """TLE-CPU: gated delta-rule decode step over FP32 buffers."""
+    if not all(0 < core._unwrap_if_constexpr(d) <= 256 for d in (k_dim, v_dim)):
+        raise ValueError("gated delta k_dim and v_dim must be in [1, 256]")
     _raw_void("standalone_gated_delta_decode_fp32",
               [_u64_ptr(q_ptr, _semantic), _u64_ptr(k_ptr, _semantic),
                _u64_ptr(v_ptr, _semantic), _u64_ptr(g_ptr, _semantic),
@@ -182,6 +225,8 @@ def gated_delta_decode(q_ptr, k_ptr, v_ptr, g_ptr, beta_ptr, state_ptr, out_ptr,
 def causal_conv1d_update(hidden_ptr, state_ptr, weight_ptr, bias_ptr, out_ptr,
                          B, C, kernel_size, silu, has_bias, _semantic=None):
     """TLE-CPU: causal conv1d decode update over BF16 (kernel_size must be 4)."""
+    if core._unwrap_if_constexpr(kernel_size) != 4:
+        raise ValueError("causal_conv1d_update requires kernel_size=4")
     _raw_void("standalone_causal_conv1d_update_bf16",
               [_u64_ptr(hidden_ptr, _semantic), _u64_ptr(state_ptr, _semantic),
                _u64_ptr(weight_ptr, _semantic), _u64_ptr(bias_ptr, _semantic),
