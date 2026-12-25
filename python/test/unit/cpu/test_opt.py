@@ -247,19 +247,27 @@ def test_cpu_external_ir_link_and_disk_cache_invalidation(tmp_path):
         tl.store(out, result)
 
     library = tmp_path / "leaf.ll"
+    helper = tmp_path / "helper.ll"
+    libraries = {"z_leaf": str(library), "a_helper": str(helper)}
+    library.write_text(
+        "declare i32 @cpu_test_helper(i32)\n"
+        "define i32 @cpu_test_add(i32 %x) {\n"
+        "  %y = call i32 @cpu_test_helper(i32 %x)\n"
+        "  ret i32 %y\n}\n"
+    )
     output = torch.empty(1, dtype=torch.int32)
     compiled_hashes = []
     for increment in (17, 29):
-        library.write_text(
-            "define i32 @cpu_test_add(i32 %x) {\n"
+        helper.write_text(
+            "define i32 @cpu_test_helper(i32 %x) {\n"
             f"  %y = add i32 %x, {increment}\n"
             "  ret i32 %y\n}\n"
         )
         # As with loaded DSOs, library files remain immutable while a prepared
         # kernel is used. A fresh JIT object exercises persistent cache lookup.
         fresh = triton.jit(kernel.fn)
-        compiled = fresh.warmup(output, 7, grid=(1,), extern_libs={"leaf": str(library)})
-        fresh[(1,)](output, 7, extern_libs={"leaf": str(library)})
+        compiled = fresh.warmup(output, 7, grid=(1,), extern_libs=libraries)
+        fresh[(1,)](output, 7, extern_libs=libraries)
         assert output.item() == 7 + increment
         compiled_hashes.append(compiled.hash)
     assert compiled_hashes[0] != compiled_hashes[1]

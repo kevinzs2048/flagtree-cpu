@@ -163,7 +163,7 @@ static bool matchPackedSME2G128Loop(scf::ForOp loop,
                                     PackedSME2G128Loop &candidate);
 static LogicalResult convertPackedSME2G128Loop(
     PackedSME2G128Loop &candidate, PatternRewriter &rewriter);
-static bool hasOnlyReadOrNoEffects(scf::ForOp loop);
+static bool hasOnlyReadOrNoEffects(Operation *op);
 static Value insertFixedInScalable(Location loc, Value fixed, Type scalableTy,
                                    PatternRewriter &rewriter);
 static Value extractFixedFromScalable(Location loc, Value scalable,
@@ -279,6 +279,9 @@ static LogicalResult convertSME2G128Dot(cpu::DotOp op,
   if (!isSME2G128Dot(op))
     return failure();
 
+  PackedSME2G128Dot packed;
+  const bool usePackedLoads = matchPackedSME2G128Dot(op, packed);
+
   Location loc = op.getLoc();
   Type i1Ty = rewriter.getI1Type();
   Type i8Ty = rewriter.getI8Type();
@@ -317,8 +320,6 @@ static LogicalResult convertSME2G128Dot(cpu::DotOp op,
 
   StringAttr smopa = StringAttr::get(
       rewriter.getContext(), "llvm.aarch64.sme.smopa.wide.nxv16i8");
-  PackedSME2G128Dot packed;
-  const bool usePackedLoads = matchPackedSME2G128Dot(op, packed);
   Value shift4Scalable;
   Value highMaskScalable;
   if (usePackedLoads) {
@@ -924,9 +925,9 @@ static LogicalResult convertSME2BF16Trunc(arith::TruncFOp op,
 // old body has no observable effect other than reading its inputs.  Unknown
 // effects are rejected as well: silently dropping a store, atomic or call is a
 // miscompile even when the dot/layout graph itself is an exact match.
-static bool hasOnlyReadOrNoEffects(scf::ForOp loop) {
+static bool hasOnlyReadOrNoEffects(Operation *op) {
   std::optional<SmallVector<MemoryEffects::EffectInstance>> effects =
-      getEffectsRecursively(loop);
+      getEffectsRecursively(op);
   if (!effects)
     return false;
   return llvm::all_of(*effects,
@@ -1587,14 +1588,22 @@ static bool matchPackedSME2G128Dot(cpu::DotOp op,
       !rhsPhysicalTy.getElementType().isInteger(8))
     return false;
   auto rhsLoad = rhsPhysicalShape.getSource().getDefiningOp<vector::LoadOp>();
-  if (!rhsLoad || lhsLoad.getIndices().empty() || rhsLoad.getIndices().empty())
-    return false;
-
-  auto lhsMemRefTy = dyn_cast<MemRefType>(lhsLoad.getBase().getType());
-  auto rhsMemRefTy = dyn_cast<MemRefType>(rhsLoad.getBase().getType());
-  if (!lhsMemRefTy || !rhsMemRefTy ||
-      !lhsMemRefTy.getElementType().isInteger(8) ||
-      !rhsMemRefTy.getElementType().isInteger(8))
+  // Slice loads use linear byte offsets and execute at the dot. Preserve
+  // the original SSA values if a panel may have changed since its load.
+  auto canReload = [&](vector::LoadOp load) {
+    if (!load || load->getBlock() != op->getBlock())
+      return false;
+    auto type = dyn_cast<MemRefType>(load.getBase().getType());
+    if (!type || type.getRank() != 1 || !type.getElementType().isInteger(8) ||
+        type.getStridesAndOffset().first.front() != 1)
+      return false;
+    for (Operation *it = load->getNextNode(); it != op.getOperation();
+         it = it->getNextNode())
+      if (!it || !hasOnlyReadOrNoEffects(it))
+        return false;
+    return true;
+  };
+  if (!canReload(lhsLoad) || !canReload(rhsLoad))
     return false;
 
   candidate.lhsPacked = {

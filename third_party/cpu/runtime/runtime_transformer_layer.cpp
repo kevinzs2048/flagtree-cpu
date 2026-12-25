@@ -386,7 +386,8 @@ EXPORT void fused_transformer_decode_layer(
     int64_t hidden, int64_t head_dim, int64_t n_heads, int64_t n_kv_heads,
     int64_t intermediate, float rms_eps
 ) {
-  if (head_dim <= 0 || head_dim > 256 || head_dim % 4 ||
+  if (hidden <= 0 || hidden % 4 || intermediate <= 0 || intermediate % 4 ||
+      head_dim <= 0 || head_dim > 256 || head_dim % 4 ||
       n_kv_heads <= 0 || n_heads <= 0 || n_heads % n_kv_heads ||
       cache_pos < 0 || cache_pos >= max_seq_len)
     return;

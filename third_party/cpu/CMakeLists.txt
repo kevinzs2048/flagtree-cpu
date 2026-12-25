@@ -85,6 +85,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     # segfault. Instead compile against the OpenMP header but leave the omp symbols
     # undefined, resolving them at load time from torch's libomp via dynamic_lookup.
     find_path(LIBOMP_INCLUDE_DIR omp.h
+      HINTS "$ENV{TRITON_LOCAL_LIBOMP_PATH}/include"
       PATHS /opt/homebrew/opt/libomp/include /usr/local/opt/libomp/include)
     if(LIBOMP_INCLUDE_DIR)
       target_include_directories(TritonCPURuntime PRIVATE ${LIBOMP_INCLUDE_DIR})

@@ -172,9 +172,10 @@ class CPUOptions:
     def __post_init__(self):
         if self.extern_libs:
             libraries = self.extern_libs.items() if isinstance(self.extern_libs, dict) else self.extern_libs
-            object.__setattr__(self, "extern_libs", tuple(sorted(
+            # LLVM LinkOnlyNeeded resolves dependencies in the supplied order.
+            object.__setattr__(self, "extern_libs", tuple(
                 (name, str(Path(path).resolve())) for name, path in libraries
-            )))
+            ))
         if self.single_program_return_type not in (None, "i32", "i64", "f32", "f64"):
             raise ValueError("Unsupported single-program C return type")
         if self.single_program_return_type and not self.enable_single_program_entry:
