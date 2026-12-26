@@ -46,6 +46,7 @@ def _sme2_g128_grouped_packed_kernel(
     K: tl.constexpr,
     OFFSET: tl.constexpr,
     EXTRA_DOT: tl.constexpr,
+    REUSE_SCALE: tl.constexpr,
 ):
     groups = K // 128
     lhs_lanes = tl.arange(0, 2048)
@@ -54,6 +55,9 @@ def _sme2_g128_grouped_packed_kernel(
     cols = tl.arange(0, 16)
     result0 = tl.zeros((16, 16), tl.float32)
     result1 = tl.zeros((16, 16), tl.float32)
+    if REUSE_SCALE:
+        saved_scale = tl.load(rhs_scale + cols)
+        tl.store(rhs_scale + cols, 0.)
     for group in tl.range(0, groups, loop_unroll_factor=1):
         lhs_packed0 = tl.load(
             lhs_data + group * 2048 + lhs_lanes
@@ -74,7 +78,7 @@ def _sme2_g128_grouped_packed_kernel(
             .permute(0, 1, 3, 2)
             .reshape((128, 16))
         )
-        scale = tl.load(rhs_scale + group * 16 + cols)
+        scale = saved_scale if REUSE_SCALE else tl.load(rhs_scale + group * 16 + cols)
         result0 += tl.dot(lhs0, rhs, out_dtype=tl.int32).to(tl.float32) * scale[None, :]
         result1 += tl.dot(lhs1, rhs, out_dtype=tl.int32).to(tl.float32) * scale[None, :]
 
@@ -111,13 +115,16 @@ def _pack_g128_lhs(lhs: torch.Tensor) -> torch.Tensor:
 
 @triton.jit
 def _sme2_w8_packed_full_k(lhs, rhs, output, side, K: tl.constexpr,
-                          INITIAL: tl.constexpr, SIDE_EFFECT: tl.constexpr):
+                          INITIAL: tl.constexpr, SIDE_EFFECT: tl.constexpr, REUSE_LHS: tl.constexpr):
     lanes = tl.arange(0, 2048)
     rows = tl.arange(0, 16)
     cols = tl.arange(0, 16)
     acc = tl.full((16, 16), INITIAL, tl.int32)
+    if REUSE_LHS:
+        saved_a = tl.load(lhs + lanes).reshape(32, 16, 4)
+        tl.store(lhs + lanes, 0)
     for group in tl.range(0, K // 128, loop_unroll_factor=1):
-        a = tl.load(lhs + group * 2048 + lanes).reshape(32, 16, 4)
+        a = saved_a if REUSE_LHS else tl.load(lhs + group * 2048 + lanes).reshape(32, 16, 4)
         b = tl.load(rhs + group * 2048 + lanes).reshape(32, 16, 4)
         a = a.permute(1, 0, 2).reshape(16, 128)
         b = b.permute(0, 2, 1).reshape(128, 16)
@@ -128,11 +135,11 @@ def _sme2_w8_packed_full_k(lhs, rhs, output, side, K: tl.constexpr,
 
 
 @requires_darwin_sme2
-@pytest.mark.parametrize("k,initial,side_effect", [
-    (128, 0, False), (256, 0, False), (4096, 0, False),
-    (256, 7, False), (256, 0, True),
+@pytest.mark.parametrize("k,initial,side_effect,reuse", [
+    (128, 0, False, False), (256, 0, False, False), (4096, 0, False, False),
+    (256, 7, False, False), (256, 0, True, False), (256, 0, False, True),
 ])
-def test_sme2_w8_packed_full_k(k, initial, side_effect):
+def test_sme2_w8_packed_full_k(k, initial, side_effect, reuse):
     torch.manual_seed(491)
     lhs = torch.randint(-128, 128, (16, k), dtype=torch.int8)
     rhs = torch.randint(-128, 128, (16, k), dtype=torch.int8)
@@ -141,7 +148,7 @@ def test_sme2_w8_packed_full_k(k, initial, side_effect):
     output = torch.empty((16, 16), dtype=torch.int32)
     side = torch.full((k // 128,), -1, dtype=torch.int32)
     args = (pack(lhs), pack(rhs), output, side)
-    meta = dict(K=k, INITIAL=initial, SIDE_EFFECT=side_effect,
+    meta = dict(K=k, INITIAL=initial, SIDE_EFFECT=side_effect, REUSE_LHS=reuse,
                 enable_sme2=True, enable_fast_math=False)
     if side_effect:
         # The fusion correctly declines the observable store. LLVM's generic
@@ -152,15 +159,18 @@ def test_sme2_w8_packed_full_k(k, initial, side_effect):
             _sme2_w8_packed_full_k.warmup(*args, grid=(1,), **meta)
         meta['enable_sme2'] = False
     compiled = _sme2_w8_packed_full_k.warmup(*args, grid=(1,), **meta)
-    if initial == 0 and not side_effect:
+    if initial == 0 and not side_effect and not reuse:
         # Full K stays in ZA; one static body has 32 MOPA instructions.
         assert compiled.asm["asm"].count("smopa") == 32
         if k > 128:
             assert len(compiled.asm["asm"].splitlines()) < 1500
-    else:
+    elif not reuse:
         # Reject variants whose state/effects the loop rewrite cannot preserve.
         assert "smopa" not in compiled.asm["asm"]
     _sme2_w8_packed_full_k[(1,)](*args, **meta)
+    if reuse:
+        assert torch.count_nonzero(args[0][0]) == 0
+        lhs = lhs[:, :128].repeat(1, k // 128)
     expected = lhs.to(torch.int64) @ rhs.to(torch.int64).T + initial
     assert torch.equal(output.to(torch.int64), expected)
     assert torch.equal(side, torch.arange(k // 128, dtype=torch.int32) + 7
@@ -284,8 +294,10 @@ def test_sme2_g128_dot_lowering():
 
 
 @requires_darwin_sme2
-@pytest.mark.parametrize("k,offset,extra", [(128, 0.0, False), (256, 0.0, False), (256, 1.0, True)])
-def test_sme2_g128_group_loop_lowering(k, offset, extra):
+@pytest.mark.parametrize("k,offset,extra,reuse", [
+    (128, 0., False, False), (256, 0., False, False), (256, 1., True, False), (256, 0., False, True),
+])
+def test_sme2_g128_group_loop_lowering(k, offset, extra, reuse):
     torch.manual_seed(1)
     m, n = 32, 16
     lhs = torch.randint(-128, 128, (m, k), dtype=torch.int8)
@@ -294,6 +306,8 @@ def test_sme2_g128_group_loop_lowering(k, offset, extra):
     lhs_scale = torch.randint(1, 5, (m,), dtype=torch.float32) / 8
     lhs_zero_point = torch.randint(-4, 5, (m,), dtype=torch.float32)
     rhs_scale = torch.randint(1, 5, (groups, n), dtype=torch.float32) / 8
+    if reuse:
+        rhs_scale[1:] = rhs_scale[0]
     rhs_weighted_sum = torch.zeros(n, dtype=torch.float32)
     for group in range(groups):
         begin = group * 128
@@ -309,11 +323,11 @@ def test_sme2_g128_group_loop_lowering(k, offset, extra):
         lhs_scale,
         lhs_zero_point,
         _pack_g128_rhs(rhs),
-        rhs_scale.reshape(-1),
+        rhs_scale.flatten().clone(),
         rhs_weighted_sum,
         output,
     )
-    meta = {"K": k, "OFFSET": offset, "EXTRA_DOT": extra, "enable_sme2": True}
+    meta = {"K": k, "OFFSET": offset, "EXTRA_DOT": extra, "REUSE_SCALE": reuse, "enable_sme2": True}
     if extra:
         meta.update(enable_fp_fusion=False, enable_fast_math=False)
     compiled = _sme2_g128_grouped_packed_kernel.warmup(
@@ -325,6 +339,8 @@ def test_sme2_g128_group_loop_lowering(k, offset, extra):
         assert "llvm.aarch64.sve.fmls" not in compiled.asm["llir"]
 
     _sme2_g128_grouped_packed_kernel[(1,)](*args, **meta)
+    if reuse:
+        assert torch.count_nonzero(args[4][:n]) == 0
     expected = torch.zeros((m, n), dtype=torch.float32)
     for group in range(groups):
         begin = group * 128

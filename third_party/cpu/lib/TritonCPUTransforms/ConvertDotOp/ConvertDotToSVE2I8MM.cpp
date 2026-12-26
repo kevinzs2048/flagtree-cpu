@@ -621,7 +621,10 @@ static bool matchPackedSME2G128Loop(scf::ForOp loop,
         !canClonePackedLoopValue(rhsScale, loop))
       return false;
     auto scaleLoad = rhsScale.getDefiningOp<vector::LoadOp>();
-    if (!canClonePackedLoopValue(scaleLoad.getBase(), loop))
+    // The rewrite reloads scales at the reduction. A scale captured before
+    // the loop may have been overwritten in memory in the meantime.
+    if (scaleLoad->getBlock() != loop.getBody() ||
+        !canClonePackedLoopValue(scaleLoad.getBase(), loop))
       return false;
     for (Value index : scaleLoad.getIndices())
       if (!canClonePackedLoopValue(index, loop))
@@ -3333,7 +3336,9 @@ static bool convertPackedW8SME2Loop(scf::ForOp oldLoop,
                          ArrayRef<int64_t>({32, 16, 4}))
       return {};
     auto load = physical.getSource().getDefiningOp<vector::LoadOp>();
-    if (!load || load.getIndices().size() != 1 ||
+    // Only reads in this effect-checked loop can be safely rematerialized.
+    if (!load || load->getBlock() != oldLoop.getBody() ||
+        load.getIndices().size() != 1 ||
         cast<VectorType>(load.getType()).getShape() !=
             ArrayRef<int64_t>({2048}))
       return {};
